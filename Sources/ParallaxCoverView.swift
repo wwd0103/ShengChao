@@ -9,6 +9,7 @@ final class ParallaxStore: ObservableObject {
     @Published var mousePosition: CGPoint = .zero  // 归一化 -1..1（屏幕中心为 0，y 向上）
     private var localMonitor: Any?
     private var globalMonitor: Any?
+    private var pollTimer: Timer?
 
     private init() {
         // 本地 monitor：app 激活时能收到全屏任意位置的 mouseMoved（频率高、跟手）
@@ -16,6 +17,24 @@ final class ParallaxStore: ObservableObject {
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] event in
             self?.updateFromScreenMouse()
             return event
+        }
+    }
+
+    /// 全局鼠标跟手（悬浮窗 3D 视差用）：
+    /// 本地 monitor 只在声潮激活时收到事件，全局 monitor 的 mouseMoved 频率极低，
+    /// 因此用 60Hz 定时器直接读 `NSEvent.mouseLocation`（纯读取，无需辅助功能权限）。
+    /// 仅在「悬浮窗打开 && 3D 封面开启」期间启用，避免无谓耗电。
+    func setGlobalTracking(_ on: Bool) {
+        if on {
+            guard pollTimer == nil else { return }
+            let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+                self?.updateFromScreenMouse()
+            }
+            RunLoop.main.add(t, forMode: .common)   // common 模式：拖动/滚动时不停摆
+            pollTimer = t
+        } else {
+            pollTimer?.invalidate()
+            pollTimer = nil
         }
     }
 
@@ -32,6 +51,7 @@ final class ParallaxStore: ObservableObject {
     }
 
     deinit {
+        pollTimer?.invalidate()
         if let localMonitor { NSEvent.removeMonitor(localMonitor) }
         if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
     }
@@ -47,17 +67,21 @@ extension CGFloat {
 
 /// 负责深度图的获取：专辑文件夹缓存优先，无则推理生成并缓存。
 /// 深度图就绪前显示原封面。
+/// 关键：首次 body 求值只显示已持有的封面（零 IO），
+/// 文件夹找图 / 深度缓存读取 / 推理全部后台执行——否则打开悬浮窗时这些工作
+/// 会把主线程占住（body 求值先于 onAppear），导致主窗口「慢一拍」才消失。
 struct ParallaxCover3DView: View {
     let cover: NSImage
     let albumFolder: URL?
+    @State private var displayImage: NSImage?   // 文件夹封面（后台解码后回填）
     @State private var depth: CGImage?
 
     var body: some View {
         Group {
             if let depth {
-                ParallaxCoverView(cover: effectiveCover, depth: depth)
+                ParallaxCoverView(cover: displayImage ?? cover, depth: depth)
             } else {
-                Image(nsImage: effectiveCover)
+                Image(nsImage: displayImage ?? cover)
                     .resizable()
                     .scaledToFill()
             }
@@ -66,32 +90,31 @@ struct ParallaxCover3DView: View {
             guard depth == nil, let folder = albumFolder else {
                 return
             }
-            // 1. 缓存优先
-            if let cached = DepthEngine.shared.loadCachedDepth(forAlbumFolder: folder) {
-                depth = cached
-                return
-            }
-            // 2. 推理生成（后台线程，不阻塞 UI）——用文件夹封面（与原型同源）
-            guard let cg = effectiveCover.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-                return
-            }
-            let d = await Task.detached(priority: .userInitiated) {
-                DepthEngine.shared.depthImage(from: cg)
+            // 主线程只做一次已有 NSImage → CGImage（模型里已解码，代价小）
+            let fallbackCG = cover.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            let result = await Task.detached(priority: .userInitiated) { () -> (CGImage, CGImage, Bool)? in
+                // 显示/推理用图：优先文件夹封面（cover.jpg 等，与 Python 原型同源），无则用内嵌 artwork
+                let art = AudioLibrary.findFolderArtwork(in: folder)
+                guard let displayCG = art?.cgImage(forProposedRect: nil, context: nil, hints: nil) ?? fallbackCG else {
+                    return nil
+                }
+                // 1. 缓存优先
+                if let cached = DepthEngine.shared.loadCachedDepth(forAlbumFolder: folder) {
+                    return (displayCG, cached, false)
+                }
+                // 2. 推理生成（后台）
+                guard let d = DepthEngine.shared.depthImage(from: displayCG) else { return nil }
+                return (displayCG, d, true)
             }.value
-            guard let d else {
-                return
+            guard let (displayCG, depthCG, generated) = result else { return }
+            displayImage = NSImage(cgImage: displayCG, size: NSSize(width: displayCG.width, height: displayCG.height))
+            depth = depthCG
+            if generated {
+                Task.detached(priority: .utility) {
+                    DepthEngine.shared.saveDepthCache(depthCG, forAlbumFolder: folder)
+                }
             }
-            depth = d
-            DepthEngine.shared.saveDepthCache(d, forAlbumFolder: folder)
         }
-    }
-
-    /// 显示/推理用图：优先文件夹封面（cover.jpg 等，与 Python 原型同源），无则用内嵌 artwork
-    private var effectiveCover: NSImage {
-        if let folder = albumFolder, let art = AudioLibrary.findFolderArtwork(in: folder) {
-            return art
-        }
-        return cover
     }
 }
 
@@ -164,7 +187,7 @@ struct ParallaxCoverView: View {
                     .scaledToFill()
             }
         }
-        .onChange(of: store.mousePosition) { _ in
+        .onChange(of: store.mousePosition) { _, _ in
             render()
         }
         .onAppear { render() }

@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 import AppKit
 import AVFoundation
 
@@ -13,7 +14,13 @@ enum AppTheme {
     var secondaryText: Color { .white.opacity(0.60) }
     var tertiaryText: Color { .white.opacity(0.45) }
     var glass: Glass {
-        isDay ? .clear : .regular
+        isDay ? .regular : .clear
+    }
+
+    /// 播放栏 / 播放列表用的玻璃：白天模式在超透明玻璃上加一层深色，
+    /// 做成"深色液态玻璃"，避免通透到看不清字
+    var barGlass: Glass {
+        isDay ? .regular : .clear.tint(Color.black.opacity(0.32))
     }
     var selectionFill: Color { Color.white.opacity(0.16) }
     var fieldFill: Color { Color.white.opacity(0.10) }
@@ -109,8 +116,67 @@ final class CoverFrameStore: ObservableObject {
 // 大封面 Hero 动画时长（原 4s，提速 9.2 倍）
 private let coverAnimationDuration: Double = 4.0 / 9.2
 
+// 大封面 Hero 的「末尾回弹」：
+// 位移仍用 easeInOut（不越过端点，关到播放栏小封面时贴边不会被 clipped 切掉），
+// 缩放单独挂弹簧：dampingFraction < 1 → 到位后轻微过冲再回落。
+// response 0.46s ≈ 一个振荡周期。打开 0.65 → 首次过冲约 6.8%（578pt 封面约 +36pt）；
+// 收起要更收敛一些：0.74 → 过冲约 3.2%（54pt 小封面对应约 ±1.7pt），"稍微降低一点点"。
+private let coverBounceOpen: Animation = .spring(response: 0.46, dampingFraction: 0.65, blendDuration: 0)
+private let coverBounceClose: Animation = .spring(response: 0.46, dampingFraction: 0.74, blendDuration: 0)
+// 弹簧尾巴比位移长，关闭时多等 0.2s 再隐藏大封面层，否则回弹被截断
+private let coverHideDelay: Double = 0.75
+
 // 歌词面板：收集每行歌词的中心 y（用于按距面板中心的距离计算边缘模糊）
+/// 专辑夹卡片在屏幕上的位置（展开动画的起点）
+struct FolderFrameKey: PreferenceKey {
+    static var defaultValue: [UUID: CGRect] = [:]
+    static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
+/// 顶栏「扫描音乐」按钮在屏幕上的矩形（搜索栏吸顶时对齐它）
+struct ScanButtonFrameKey: PreferenceKey {
+    static var defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        if next != .zero { value = next }
+    }
+}
+
+/// 歌曲列表的滚动偏移（负数越界），用于搜索栏吸顶判断
+struct SongScrollKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
+/// 专辑「封面本身」在屏幕上的矩形（不含下方标题），飞行落点用
+struct AlbumCoverRectKey: PreferenceKey {
+    static var defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
+/// 专辑卡片在屏幕上的落点（专辑夹展开动画用）
+struct AlbumFrameKey: PreferenceKey {
+    static var defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
 struct LyricMidKey: PreferenceKey {
+    static var defaultValue: [Int: CGFloat] = [:]
+    static func reduce(value: inout [Int: CGFloat], nextValue: () -> [Int: CGFloat]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
+// 歌词面板：收集每行的高度（命中判定用；宽度无关）
+struct LyricHeightKey: PreferenceKey {
     static var defaultValue: [Int: CGFloat] = [:]
     static func reduce(value: inout [Int: CGFloat], nextValue: () -> [Int: CGFloat]) {
         value.merge(nextValue()) { _, new in new }
@@ -119,43 +185,146 @@ struct LyricMidKey: PreferenceKey {
 
 // MARK: - 液态玻璃主界面
 
+/// 背景封面旋转引擎：30fps 角度驱动，独立于任何窗口的可见性。
+/// 播放中 且 非节能 且 悬浮窗未开（主窗口可见）时才旋转；
+/// 悬浮窗打开（主窗口被隐藏）时由 FloatingPlayerView 直接调 update 暂停，避免不可见空转。
+final class BackgroundRotation: ObservableObject {
+    static let shared = BackgroundRotation()
+
+    @Published private(set) var angle: Double = 0
+    private var timer: Timer?
+
+    /// 统一状态入口：播放/节能/悬浮窗任一条件不满足即停
+    func update(playing: Bool, energySaving: Bool, floatingOpen: Bool) {
+        if playing && !energySaving && !floatingOpen {
+            start()
+        } else {
+            stop()
+        }
+    }
+
+    func reset() {
+        stop()
+        angle = 0
+    }
+
+    private func start() {
+        guard timer == nil else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.angle = (self.angle + 0.3).truncatingRemainder(dividingBy: 360)
+        }
+    }
+
+    private func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
+}
+
 struct ContentView: View {
     @ObservedObject private var library = AudioLibrary.shared
+    // 背景旋转不再由 ContentView 观察：它 30fps 发布角度，若让本视图订阅，
+    // 整个主界面（含歌曲列表）会每帧重算，播放时滚动会卡死。
+    // 角度读取下沉到 RotatingArtworkBackground 这个叶子视图里。
     @State private var selectedSidebar = "专辑"
-    @State private var rotationAngle: Double = 0
-    @State private var rotationTimer: Timer?
+    @State private var scanButtonFrame: CGRect = .zero
     @State private var showFullCover = false
     @State private var showLyrics = false
     @State private var coverVisible = false  // 大封面层可见性（关闭时延迟隐藏，保证回程动画可见）
     @ObservedObject private var coverFrameStore = CoverFrameStore.shared
     @State private var coverSeekPosition: Double = 0
     @State private var coverIsDragging = false
-    @State private var lyricMids: [Int: CGFloat] = [:]  // 每行歌词中心 y（边缘模糊用）
+    @State private var lyricMids: [Int: CGFloat] = [:]
+    @State private var liveLyricIndex = 0      // 逐帧刷新的当前歌词行
+    @State private var hoveredLyricIndex: Int? = nil  // 鼠标悬停的歌词行（点击前先看清点的是哪句）
+    @State private var hoverPoint: CGPoint? = nil     // 鼠标在歌词面板中的位置（滚动后据此重算）
+    @State private var lyricHeights: [Int: CGFloat] = [:]  // 每行高度（命中判定用）
+    @State private var needsInitialScroll = true      // 歌词面板首次布局完成后滚到当前行（onAppear 那次太早）
+    @State private var statusVisible = false          // 左上角状态信息是否可见（出现 5s 后自动淡出）
+    @State private var statusHideTask: Task<Void, Never>? = nil
     @State private var volumeIndicatorVisible = false
     @State private var volumeIndicatorTask: Task<Void, Never>?
     @State private var keyMonitor: Any? = nil
     @Namespace private var coverNamespace
+    @Namespace private var albumHero          // 专辑夹 → 专辑网格的 hero 过渡
+    @Namespace private var searchHero         // 歌曲页搜索栏吸顶过渡
+    @AppStorage("albumViewMode") private var albumViewMode = "grid"
     @AppStorage("nightMode") private var nightMode = true
     @AppStorage("energySaving") private var energySaving = false
     @AppStorage("dynamicCoverEnabled") private var dynamicCoverEnabled = true
     @AppStorage("cover3DEnabled") private var cover3DEnabled = false
+    @AppStorage("floatingOpen") private var floatingOpen = false
+    @AppStorage("karaokeEnabled") private var karaokeEnabled = true
+    @AppStorage("settingsWindowOpen") private var settingsWindowOpen = false
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
+                // 1) 内容层：贯穿整个窗口纵向（从顶栏下方一直滚到播放栏底下）
+                MainArea(library: library, hero: albumHero, searchHero: searchHero, selectedSection: selectedSidebar)
+                    // 封面流：让内容层铺满整个窗口（封面从侧边栏左边一直铺到窗口右边）
+                    .padding(.leading, 226)
+                    .padding(.trailing, 14)
+                    .contentMargins(.top, 60, for: .scrollContent)
+                    .contentMargins(.bottom, 96, for: .scrollContent)
+
+                // 专辑夹展开/收拢的飞行封面：同一个视图从起点插值到终点，全程不换对象
+                if let flight = library.albumFlight {
+                    let origin = geo.frame(in: .global).origin
+                    ZStack {
+                        // 与专辑夹图标一致：索引 0 画在最上层（图标里是 reversed 绘制，
+                        // 所以第 1 张在最上面）；起飞瞬间的重叠顺序必须一致
+                        ForEach(Array(flight.items.reversed())) { item in
+                            let r = flight.flying ? (item.to ?? item.from) : item.from
+                            CoverArtwork(artwork: item.artwork, fallbackName: item.name, size: 40)
+                                .frame(width: r.width, height: r.height)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                // 不加阴影：多张封面在收拢时会叠在一起，
+                                // 每张的阴影叠加起来就是那条明显的黑边
+                                .rotationEffect(.degrees(flight.flying ? item.toRotation : item.fromRotation))
+                                .position(x: r.midX - origin.x, y: r.midY - origin.y)
+                        }
+                    }
+                    .allowsHitTesting(false)
+                    .animation(.spring(response: 0.5, dampingFraction: 0.76), value: flight.flying)
+                }
+
+                // 播放列表浮层：贴右侧，材质与播放栏一致；上限在播放栏上沿之上
+                if library.queuePanelOpen {
+                    HStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        QueuePanelView(library: library)
+                            .padding(.trailing, 14)
+                    }
+                    .padding(.top, 64)
+                    .padding(.bottom, 118)
+                    .transition(.asymmetric(
+                        insertion: .move(edge: .trailing).combined(with: .opacity),
+                        removal: .move(edge: .trailing).combined(with: .opacity)
+                    ))
+                    .zIndex(4)
+                }
+
+                // 2) 原始布局：顶栏 / 侧边栏 / 播放栏 位置保持原样；
+                //    内容位置用 Spacer 占位（Spacer 不拦截鼠标事件，滚动照常）
                 VStack(spacing: 0) {
                     TopBar(library: library)
                         .padding(.horizontal, 20)
                         .padding(.top, 12)
                         .padding(.bottom, 10)
 
-                    if !library.statusMessage.isEmpty {
+                    // 只在"完成"后出现：扫描/补词进行中的进度信息不占用这块区域
+                    if statusVisible && !library.statusMessage.isEmpty
+                        && !library.isScanning && !library.lyricsDownloading {
                         statusBar
+                            .padding(.horizontal, 14)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
                     }
 
                     HStack(spacing: 14) {
                         Sidebar(selected: $selectedSidebar, library: library)
-                        MainArea(library: library, selectedSection: selectedSidebar)
+                        Spacer(minLength: 0)
                     }
                     .padding(.horizontal, 14)
                     .padding(.bottom, 14)
@@ -168,9 +337,33 @@ struct ContentView: View {
                         .padding(.bottom, 14)
                 }
 
+
                 // 大封面（常驻；背景淡入淡出，封面不透明只做位移动画）
                 fullCoverOverlay
                     .zIndex(10)
+
+                // 歌曲页搜索栏吸顶：滚过标题行后移到顶栏高度、窗口水平居中
+                if library.songSearchPinned, selectedSidebar == "歌曲",
+                   !showFullCover, !settingsWindowOpen {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundStyle(theme.secondaryText)
+                        TextField("搜索歌曲", text: Binding(
+                            get: { library.songSearchText },
+                            set: { library.songSearchText = $0 }
+                        ))
+                        .textFieldStyle(.plain)
+                        .foregroundStyle(theme.primaryText)
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(width: 220, height: 34)
+                    .glassEffect(in: Capsule())
+                    .matchedGeometryEffect(id: "songSearch", in: searchHero)
+                    .position(x: pinnedSearchX(origin: geo.frame(in: .global).origin,
+                                               fallbackWidth: geo.size.width),
+                              y: pinnedSearchY(origin: geo.frame(in: .global).origin))
+                    .zIndex(15)
+                }
 
                 if showFullCover {
                     // 「词」按钮 - 用窗口实际尺寸显式定位到右上角（不受布局膨胀影响）
@@ -190,31 +383,45 @@ struct ContentView: View {
                     .position(x: geo.size.width - 46, y: 46 - windowTopInset)
                     .zIndex(20)
                 }
+
+                // 设置：整页覆盖在主界面上（同一窗口内，全屏下也能直接显示，不再另开新窗口）
+                if settingsWindowOpen {
+                    SettingsView(onClose: {
+                        withAnimation(.easeInOut(duration: 0.18)) { settingsWindowOpen = false }
+                    })
+                    .zIndex(40)
+                    .transition(.opacity)
+                }
             }
             .background(backgroundView)
         }
+        .onPreferenceChange(ScanButtonFrameKey.self) { scanButtonFrame = $0 }
         .environment(\.theme, nightMode ? .night : .day)
-        .onChange(of: library.isPlaying) { playing in
-            if playing && !energySaving {
-                startRotation()
+        .onChange(of: library.isPlaying) { _, playing in
+            BackgroundRotation.shared.update(playing: playing, energySaving: energySaving, floatingOpen: floatingOpen)
+        }
+        .onChange(of: energySaving) { _, saving in
+            if saving {
+                BackgroundRotation.shared.reset()
             } else {
-                stopRotation()
+                BackgroundRotation.shared.update(playing: library.isPlaying, energySaving: false, floatingOpen: floatingOpen)
             }
         }
-        .onChange(of: energySaving) { saving in
-            if saving {
-                stopRotation()
-                rotationAngle = 0
-            } else if library.isPlaying {
-                startRotation()
-            }
+        .onChange(of: floatingOpen) { _, open in
+            BackgroundRotation.shared.update(playing: library.isPlaying, energySaving: energySaving, floatingOpen: open)
+        }
+        .onChange(of: library.statusMessage) { _ in
+            showStatusTemporarily()
+        }
+        .onAppear {
+            showStatusTemporarily()
         }
         .onChange(of: showFullCover) { showing in
             if showing {
                 coverVisible = true
             } else {
-                // 等关闭动画结束再隐藏大封面层，让回程动画可见
-                DispatchQueue.main.asyncAfter(deadline: .now() + coverAnimationDuration + 0.15) {
+                // 等关闭动画（含弹簧回弹尾巴）结束再隐藏大封面层，让回程动画完整可见
+                DispatchQueue.main.asyncAfter(deadline: .now() + coverHideDelay) {
                     if !showFullCover {
                         coverVisible = false
                     }
@@ -278,14 +485,6 @@ struct ContentView: View {
         }
     }
 
-    private func startRotation() {
-        guard !energySaving else { return }
-        rotationTimer?.invalidate()
-        rotationTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { _ in
-            rotationAngle = (rotationAngle + 0.3).truncatingRemainder(dividingBy: 360)
-        }
-    }
-
     // 大封面界面：方向键调音量时在顶端显示音量胶囊，1.6s 后自动淡出
     private func showVolumeIndicator() {
         guard showFullCover else { return }
@@ -302,27 +501,31 @@ struct ContentView: View {
         }
     }
 
-    private func stopRotation() {
-        rotationTimer?.invalidate()
-        rotationTimer = nil
-    }
-
     @ViewBuilder
     private var backgroundView: some View {
-        if let artwork = library.currentTrack?.artwork {
-            Image(nsImage: artwork)
-                .resizable()
-                .scaledToFill()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .blur(radius: 22)
-                .overlay(Color.black.opacity(0.22))
-                .scaleEffect(1.5)
-                .rotationEffect(.degrees(rotationAngle))
-                .compositingGroup()
-                .ignoresSafeArea()
-        } else {
-            Background()
+        ZStack {
+            if let artwork = library.currentTrack?.artwork {
+                RotatingArtworkBackground(artwork: artwork)
+            } else {
+                Background()
+            }
+            // 专辑色场：主色自左上、次色自右下晕开（不随封面旋转）
+            paletteWash
         }
+    }
+
+    /// 由当前专辑配色生成的背景光晕（切歌时随 albumPalette 1.2s 过渡）
+    private var paletteWash: some View {
+        let palette = library.albumPalette
+        return ZStack {
+            RadialGradient(colors: [palette.glow.opacity(0.33), .clear],
+                           center: .topLeading, startRadius: 20, endRadius: 1100)
+            RadialGradient(colors: [palette.secondary.opacity(0.38), .clear],
+                           center: .bottomTrailing, startRadius: 20, endRadius: 1100)
+            Color.black.opacity(0.10)
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
     }
 
     @ViewBuilder
@@ -335,15 +538,31 @@ struct ContentView: View {
             let hasSmall = sc.width > 1 && sc.height > 1
             let startX = hasSmall ? sc.midX : (wf.origin.x + 59)
             let startY = hasSmall ? sc.midY : (wf.origin.y + wf.height - 57)
-            let coverX: CGFloat = (showFullCover ? wf.width / 2 : startX - wf.origin.x) - (showLyrics ? 300 : 0)
-            let coverY: CGFloat = showFullCover ? wf.height / 2 : startY - wf.origin.y
+            // 大封面边长：窗口高度的 50%，限制在 480–640pt
+            let coverSide = min(640, max(480, wf.height * 0.5))
+            // 大封面：横向落在「窗口左缘 ↔ 歌词面板左缘」的正中；纵向在 4/7 高度（偏上）
+            let lyricsLeftEdge = wf.width / 2 + 60
+            let coverX: CGFloat = showFullCover
+                ? (showLyrics ? lyricsLeftEdge / 2 : wf.width / 2)
+                : startX - wf.origin.x - (showLyrics ? 300 : 0)
+            // 纵向：距底 4/7（即距顶 3/7），位置偏下
+            let coverY: CGFloat = showFullCover ? wf.height * 3 / 7 : startY - wf.origin.y
             ZStack {
+                // 全窗点击层：只在大封面时存在，点空白处关闭（放在封面/进度条之下，
+                // 不会抢走它们的手势）
+                if showFullCover {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture { closeFullCover() }
+                }
+
                 // 背景（慢慢淡入淡出，逐渐盖住主界面玻璃栏）
                 // 必须显式约束到窗口尺寸：resizable Image + maxWidth/maxHeight .infinity
                 // 会取图片像素理想尺寸（如 1342×1342）导致溢出 ZStack，翻转 .position 坐标系
                 backgroundView
                     .frame(width: geo.size.width, height: geo.size.height)
                     .clipped()
+                    .allowsHitTesting(false)
                     .opacity(showFullCover ? 1 : 0)
                     .animation(.easeInOut(duration: coverAnimationDuration), value: showFullCover)
 
@@ -361,53 +580,75 @@ struct ContentView: View {
                     } else {
                         CoverArtwork(artwork: library.currentTrack?.artwork,
                                      fallbackName: library.currentTrack?.title ?? "music",
-                                     size: 578)
+                                     size: coverSide)
                     }
                 }
-                .modifier(HeroCover(progress: showFullCover ? 1 : 0))
+                .modifier(HeroCover(progress: showFullCover ? 1 : 0, side: coverSide))
+                // 末尾回弹：缩放走弹簧（打开 6.8% / 收起 3.2% 过冲），位移仍走 easeInOut
+                .animation(showFullCover ? coverBounceOpen : coverBounceClose, value: showFullCover)
                 .opacity(coverVisible ? 1 : 0)
                 .animation(nil, value: coverVisible)
                 .position(x: coverX, y: coverY)
                 .animation(.easeInOut(duration: coverAnimationDuration), value: showFullCover)
                 .shadow(color: .black.opacity(0.45), radius: 42, y: 18)
+                .allowsHitTesting(showFullCover)   // 非大封面时封面只是装饰，不接收点击
+                .onTapGesture { if showFullCover { closeFullCover() } }
 
                 // 进度条（封面下方：封面底边与窗口底边的中点）
-                coverProgressBar
+                coverControls(width: coverSide)
                     .opacity(coverVisible ? 1 : 0)
                     .animation(nil, value: coverVisible)
-                    .position(x: coverX, y: (coverY + 578 / 2 + wf.height) / 2)
+                    .allowsHitTesting(showFullCover)
+                    .position(x: coverX, y: (coverY + coverSide / 2 + wf.height) / 2 - 18)
 
                 // 歌词（右侧，纵向充满窗口，向右扩展）
                 if showLyrics {
-                    let lyricsLeft = wf.width / 2 + 60                       // 左边缘固定（封面右侧）
-                    let lyricsWidth = max(480, wf.width - 40 - lyricsLeft)   // 右边缘距窗口 40
+                    let lyricsLeft = wf.width / 2 + 60
+                    let lyricsWidth = max(480, wf.width - 40 - lyricsLeft)
                     lyricsPanel(height: wf.height)
                         .frame(width: lyricsWidth, height: wf.height)
+                        // 手势必须在 position 之前：position 会让视图撑满父容器，
+                        // 写在后面会让"吞点击"区域变成整个窗口（进度条就拖不动了）
+                        .contentShape(Rectangle())
+                        .onTapGesture { if showFullCover { closeFullCover() } }
                         .position(x: lyricsLeft + lyricsWidth / 2, y: wf.height / 2)
                         .transition(.opacity)
-                        .onTapGesture { }  // 点歌词区域不关闭大封面
                 }
 
                 // 音量指示胶囊（顶端居中偏下，调音量时出现）
                 volumeIndicator
                     .position(x: wf.width / 2, y: 66 - windowTopInset)
                     .zIndex(30)
+                    .allowsHitTesting(false)
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
         }
-        .contentShape(Rectangle())
-        .onTapGesture {
-            withAnimation(.easeInOut(duration: coverAnimationDuration)) {
-                showFullCover = false
-                showLyrics = false
-            }
-        }
-        .allowsHitTesting(showFullCover)
+
         .ignoresSafeArea()
     }
 
     private var theme: AppTheme { nightMode ? .night : .day }
+
+    /// 关闭大封面（点封面 / 点空白 / 按 Z 都走这里）
+    private func closeFullCover() {
+        withAnimation(.easeInOut(duration: coverAnimationDuration)) {
+            showFullCover = false
+            showLyrics = false
+        }
+    }
+
+    /// 吸顶搜索栏的水平位置：右边缘对齐「扫描音乐」左边缘，间距与顶栏按钮间距一致（10pt）
+    private func pinnedSearchX(origin: CGPoint, fallbackWidth: CGFloat) -> CGFloat {
+        guard scanButtonFrame != .zero else { return fallbackWidth / 2 }
+        return scanButtonFrame.minX - origin.x - 10 - 110   // 10 = 按钮间距，110 = 搜索框半宽
+    }
+
+    /// 垂直位置：与顶栏按钮中心齐平
+    private func pinnedSearchY(origin: CGPoint) -> CGFloat {
+        guard scanButtonFrame != .zero else { return 32 }
+        return scanButtonFrame.midY - origin.y
+    }
 
     // 窗口化时顶部标题栏高度（全屏为 0），「词」按钮用它保持相对窗口最顶边的固定位置
     private var windowTopInset: CGFloat {
@@ -432,19 +673,187 @@ struct ContentView: View {
                     library.seek(to: coverSeekPosition)
                 }
             })
-            .tint(.white)
+            // 进度条颜色 = 歌词高亮色（专辑主色混白 34%，AlbumPalette.lyricBright），与歌词同一套配色
+            .tint(library.albumPalette.lyricBright)
 
             Text(library.formatTime(duration))
                 .font(.caption.monospacedDigit())
                 .foregroundColor(.white.opacity(0.75))
                 .frame(width: 48, alignment: .trailing)
         }
-        .frame(width: 578)
+        .frame(maxWidth: .infinity)
         .onChange(of: library.currentTime) { t in
             if !coverIsDragging {
                 coverSeekPosition = t
             }
         }
+    }
+
+    /// 实时码率（和主界面播放栏同一个数据源：library.liveBitrate）。
+    /// 它是按播放位置从码率曲线里取值的，会随播放进度变化；
+    /// 而 track.bitrate 只是整轨平均码率（整轨 WAV 直接是文件总大小算出来的恒定值）。
+    private var bitrateText: String {
+        guard let b = library.liveBitrate, b > 0 else { return "—" }
+        return "\(b) kbps"
+    }
+
+    /// 大封面控制区：标题/艺人 + 收藏/更多 → 进度条 + 时间/码率 → 随机/上一首/播放/下一首/循环
+    private func coverControls(width: CGFloat) -> some View {
+        let track = library.currentTrack
+        let isFavorite = track.map { library.isFavorite($0) } ?? false
+        let duration = track?.duration ?? 0
+        let remaining = max(0, duration - library.currentTime)
+        return VStack(alignment: .leading, spacing: 0) {
+            // 标题行
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(track?.title ?? "未在播放")
+                        .font(.system(size: 26, weight: .bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Text(track.map { "\($0.artist) — \($0.album)" } ?? "—")
+                        .font(.system(size: 15))
+                        .foregroundStyle(.white.opacity(0.62))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 12)
+
+                Button {
+                    if let t = track { library.toggleFavorite(t) }
+                } label: {
+                    Image(systemName: isFavorite ? "heart.fill" : "heart")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(isFavorite ? library.albumPalette.lyricBright : .white.opacity(0.85))
+                        .frame(width: 38, height: 38)
+                        .background(.white.opacity(0.12), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(track == nil)
+                .help(isFavorite ? "取消喜欢" : "喜欢")
+
+                Menu {
+                    Button(isFavorite ? "取消喜欢" : "喜欢") {
+                        if let t = track { library.toggleFavorite(t) }
+                    }
+                    Button("在 Finder 中显示") {
+                        if let url = track?.url {
+                            NSWorkspace.shared.activateFileViewerSelecting([url])
+                        }
+                    }
+                    Button("添加歌词…") {
+                        if let a = library.albums.first(where: { $0.name == track?.album }) {
+                            Task { await library.downloadLyrics(for: a) }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .frame(width: 38, height: 38)
+                        .background(.white.opacity(0.12), in: Circle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .frame(width: 38, height: 38)
+            }
+
+            // 进度 + 时间 / 码率
+            VStack(spacing: 6) {
+                Slider(value: $coverSeekPosition, in: 0...max(1, duration),
+                       onEditingChanged: { editing in
+                    coverIsDragging = editing
+                    if !editing { library.seek(to: coverSeekPosition) }
+                })
+                .tint(library.albumPalette.lyricBright)
+                .onChange(of: library.currentTime) { t in
+                    if !coverIsDragging { coverSeekPosition = t }
+                }
+
+                HStack {
+                    Text(library.formatTime(library.currentTime))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.55))
+                    Spacer()
+                    HStack(spacing: 6) {
+                        WaveformBars(isPlaying: library.isPlaying,
+                                     color: .white.opacity(0.55))
+                        Text(bitrateText)
+                            .font(.caption.monospacedDigit())
+                    }
+                    .foregroundStyle(.white.opacity(0.55))
+                    Spacer()
+                    Text("-\(library.formatTime(remaining))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+            }
+            .padding(.top, 20)
+
+            // 传输控制：随机 / 上一首 / 播放 / 下一首 / 循环
+            HStack(spacing: 0) {
+                Button { library.isShuffled.toggle() } label: {
+                    Image(systemName: "shuffle")
+                        .font(.system(size: 20, weight: .medium))
+                        .foregroundStyle(library.isShuffled ? library.albumPalette.lyricBright
+                                                            : .white.opacity(0.9))
+                        .frame(width: 40, height: 40)
+                }
+                .buttonStyle(.plain)
+                .help(library.isShuffled ? "随机播放：开" : "随机播放：关")
+
+                Spacer()
+
+                HStack(spacing: 30) {
+                Button { library.previous() } label: {
+                    Image(systemName: "backward.fill")
+                        .font(.system(size: 24, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 52, height: 52)
+                }
+                .buttonStyle(.plain)
+                .disabled(library.tracks.isEmpty)
+
+                Button { library.togglePlay() } label: {
+                    Image(systemName: library.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 30, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 64, height: 64)
+                }
+                .buttonStyle(.plain)
+                .disabled(track == nil)
+
+                Button { library.next() } label: {
+                    Image(systemName: "forward.fill")
+                        .font(.system(size: 24, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 52, height: 52)
+                }
+                .buttonStyle(.plain)
+                .disabled(library.tracks.isEmpty)
+                }
+
+                Spacer()
+
+                Button {
+                    switch library.repeatMode {
+                    case .off: library.repeatMode = .all
+                    case .all: library.repeatMode = .one
+                    case .one: library.repeatMode = .off
+                    }
+                } label: {
+                    Image(systemName: library.repeatMode == .one ? "repeat.1" : "repeat")
+                        .font(.system(size: 20, weight: .medium))
+                        .foregroundStyle(library.repeatMode == .off ? .white.opacity(0.9)
+                                                                    : library.albumPalette.lyricBright)
+                        .frame(width: 40, height: 40)
+                }
+                .buttonStyle(.plain)
+                .help(library.repeatMode == .one ? "单曲循环"
+                      : (library.repeatMode == .all ? "列表循环" : "不循环"))
+            }
+            .padding(.top, 10)
+        }
+        .frame(width: width)
     }
 
     // 音量指示胶囊（大封面界面顶端）
@@ -479,7 +888,7 @@ struct ContentView: View {
         let halfHeight = height / 2
         return ScrollViewReader { proxy in
             ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 44) {
+                VStack(alignment: .leading, spacing: 22) {
                     if lines.isEmpty {
                         Text("暂无歌词")
                             .font(.headline)
@@ -487,44 +896,202 @@ struct ContentView: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
                         ForEach(Array(lines.enumerated()), id: \.element.id) { index, line in
-                            let isCurrent = index == currentLyricIndex
-                            Text(line.text)
-                                .font(.system(size: isCurrent ? 56 : 28,
-                                              weight: isCurrent ? .semibold : .regular))
-                                .foregroundColor(.white.opacity(isCurrent ? 1.0 : 0.4))
+                            let isCurrent = index == liveLyricIndex
+                            let isHovered = !isCurrent && hoveredLyricIndex == index
+                            // 波次弹性：离当前行越远的后续行，位移越多、回落越晚
+                            // （当前行先归位 → 下一句立刻跟上 → 再后面的依次延迟 30ms 追上）
+                            // 上下对称的波浪：下方行从下面弹上来，上方行从上面落下来
+                            let gap = index - liveLyricIndex
+                            let cascadeDistance = min(abs(gap), 8)
+                            let direction: CGFloat = gap >= 0 ? 1 : -1
+                            let cascade = CGFloat(cascadeDistance) * 13 * direction
+                            let cascadeScale = 1.0 - Double(cascadeDistance) * 0.012
+                            let cascadeDelay = Double(cascadeDistance) * 0.06
+                            // 当前行：逐字高亮（高亮层被遮罩擦过，文字本身不变 → 不重排）
+                            // 小字保持原样：非当前行按 28pt 排版，该单行就单行。
+                            // 变成当前行时，占位层立刻切成 56pt 的排版尺寸（折行数、行高、最终位置当场定死），
+                            // 之后只有可见层在交叉淡入 + 放大，不会中途重排把上下顶开。
+                            ZStack(alignment: .leading) {
+                                // 占位层：只决定尺寸，不可见，切换瞬间到位（不参与动画）
+                                Text(line.text)
+                                    .font(.system(size: isCurrent ? 56 : 28,
+                                                  weight: isCurrent ? .semibold : .regular))
+                                    .opacity(0)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .transaction { $0.animation = nil }
+
+                                if !isCurrent {
+                                    Text(line.text)
+                                        .font(.system(size: 28, weight: .regular))
+                                        .foregroundColor(.white.opacity(isHovered ? 0.94 : 0.4))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .transition(.opacity.combined(with: .scale(scale: 1.08, anchor: .leading))
+                                            .animation(.spring(response: 0.45, dampingFraction: 0.70)))
+                                }
+
+                                if isCurrent {
+                                    Group {
+                                        if karaokeEnabled {
+                                            KaraokeLineView(text: line.text,
+                                                            fontSize: 56,
+                                                            weight: .semibold,
+                                                            lineStart: line.time,
+                                                            lineEnd: lineEndTime(for: index),
+                                                            startOffset: library.currentTrack?.startOffset ?? 0,
+                                                            lyricOffset: library.lyricOffset,
+                                                            isPlaying: library.isPlaying,
+                                                            highlight: library.albumPalette.lyricBright)
+                                        } else {
+                                            Text(line.text)
+                                                .font(.system(size: 56, weight: .semibold))
+                                                .foregroundColor(library.albumPalette.lyricBright)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                        }
+                                    }
+                                    // 0.5 倍正好是 28pt：放大是「小字长成大字」，缩回是「大字缩回小字」
+                                    .transition(.opacity.combined(with: .scale(scale: 0.50, anchor: .leading))
+                                        .animation(.spring(response: 0.52, dampingFraction: 0.62)))
+                                }
+                            }
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 // 背景测量真实位置（长句自动换行后按整块中心计算模糊）
                                 .background(
                                     GeometryReader { g in
-                                        Color.clear.preference(
-                                            key: LyricMidKey.self,
-                                            value: [index: g.frame(in: .named("lyricsPanel")).midY]
-                                        )
+                                        let f = g.frame(in: .named("lyricsPanel"))
+                                        Color.clear
+                                            .preference(key: LyricMidKey.self, value: [index: f.midY])
+                                            .preference(key: LyricHeightKey.self, value: [index: f.height])
                                     }
                                 )
-                                .blur(radius: lyricBlur(for: index, half: halfHeight))
-                                .opacity(lyricFade(for: index, half: halfHeight))
-                                .animation(.spring(response: 0.45, dampingFraction: 0.6), value: isCurrent)
+                                // 悬停：去模糊 + 提亮 + 整行浅色底 —— 让用户看清即将点击的是哪一句
+                                .blur(radius: isHovered ? 0 : lyricBlur(for: index, half: halfHeight))
+                                .opacity(isHovered ? 1.0 : lyricFade(for: index, half: halfHeight))
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(Color.white.opacity(isHovered ? 0.08 : 0))
+                                        .padding(.vertical, -7)
+                                )
+                                .animation(.easeOut(duration: 0.12), value: hoveredLyricIndex)
+                                // 高亮切换：字号/颜色/模糊/透明度统一缓动过渡，
+                                // 只给 isCurrent 做动画会让模糊值硬切，视觉上就是"顿一下"
+                                .animation(.spring(response: 0.42, dampingFraction: 0.72), value: isCurrent)
+                                .contentShape(Rectangle())
+                                // 波浪式弹性：后续行先「悬」在下方并略小，再按距离依次落位
+                                .offset(y: cascade)
+                                .scaleEffect(cascadeScale, anchor: .leading)
+                                .animation(.spring(response: 0.62, dampingFraction: 0.52)
+                                            .delay(cascadeDelay), value: liveLyricIndex)
+                                // 命中统一由面板负责：逐行 onHover 在 offset 位移下会命中错行
                                 .id(index)
                         }
                     }
                 }
                 .onPreferenceChange(LyricMidKey.self) { dict in
                     lyricMids = dict
+                    // 自动滚动/切行会让行从鼠标下方移走，而鼠标没动时 hover 事件不会重发 →
+                    // 每次位置更新后用当前指针位置重算，高亮始终跟着鼠标所在的那一行
+                    if let p = hoverPoint { hoveredLyricIndex = lyricHitIndex(at: p) }
+                    // 首次测量到行位置（= 布局完成）后才滚到当前行。
+                    // onAppear 里那次 scrollTo 跑在 ScrollView 测量之前，滚不动 → 当前行停在顶部。
+                    if needsInitialScroll && !dict.isEmpty {
+                        needsInitialScroll = false
+                        DispatchQueue.main.async {
+                            proxy.scrollTo(liveLyricIndex, anchor: .center)
+                        }
+                    }
                 }
+                .onPreferenceChange(LyricHeightKey.self) { lyricHeights = $0 }
+                .onContinuousHover(coordinateSpace: .named("lyricsPanel")) { phase in
+                    switch phase {
+                    case .active(let p):
+                        hoverPoint = p
+                        hoveredLyricIndex = lyricHitIndex(at: p)
+                    case .ended:
+                        hoverPoint = nil
+                        hoveredLyricIndex = nil
+                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if let i = hoveredLyricIndex { playFromLyricLine(i) }
+                }
+                .help("点击歌词跳转到该句")
                 // 顶部/底部留出半屏高度的空白，保证高亮行（含第一行/最后一行）始终能滚动到面板中央
                 .padding(.top, max(halfHeight - 32, 24))
                 .padding(.bottom, max(halfHeight - 32, 24))
             }
             .coordinateSpace(name: "lyricsPanel")
-            .onChange(of: currentLyricIndex) { _ in
-                withAnimation(.spring(response: 0.45, dampingFraction: 0.55, blendDuration: 0.2)) {
-                    proxy.scrollTo(currentLyricIndex, anchor: .center)
+            // 切歌后行索引/行高全变了：清掉悬停与测量缓存，并重新做一次首滚
+            .onChange(of: library.currentTrack?.id) { _ in
+                hoveredLyricIndex = nil
+                lyricMids = [:]
+                lyricHeights = [:]
+                needsInitialScroll = true
+            }
+            // 底部渐隐：越往下越透明（配合逐行 blur，歌词在下沿自然化开，而不是被硬边切掉）
+            .mask(
+                VStack(spacing: 0) {
+                    Rectangle()
+                    LinearGradient(
+                        stops: [
+                            .init(color: .black, location: 0.0),
+                            .init(color: .black.opacity(0.82), location: 0.30),
+                            .init(color: .black.opacity(0.38), location: 0.62),
+                            .init(color: .clear, location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 150)
+                }
+            )
+            .onChange(of: liveLyricIndex) { _ in
+                // 关键：当前行 28pt → 56pt 会让这一行的布局高度当场改变（+32pt，中心下移 16pt）。
+                // 如果和状态变更在同一个事务里 scrollTo，目标位置是按"改之前"的布局算的 → 稳定偏下 ~16pt。
+                // 所以先让这一帧的布局落地，下一轮 runloop 再滚（≈16ms，肉眼无感），目标一次算准，
+                // 不再需要事后补偿滚动（那会在波次收尾窗口里插入第二次滚动 → 不丝滑）。
+                let target = liveLyricIndex
+                DispatchQueue.main.async {
+                    withAnimation(.spring(response: 0.46, dampingFraction: 0.78, blendDuration: 0.1)) {
+                        proxy.scrollTo(target, anchor: .center)
+                    }
                 }
             }
-            .onAppear {
-                proxy.scrollTo(currentLyricIndex, anchor: .center)
+            .onDisappear {
+                hoveredLyricIndex = nil
+                needsInitialScroll = true   // 下次打开面板时重新做首滚
             }
+            .onAppear {
+                // 立刻滚一次做兜底（布局已就绪时有效）；真正的首滚由 onPreferenceChange 在测量完成后执行
+                needsInitialScroll = true
+                proxy.scrollTo(liveLyricIndex, anchor: .center)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                    if needsInitialScroll {
+                        needsInitialScroll = false
+                        proxy.scrollTo(liveLyricIndex, anchor: .center)
+                    }
+                }
+            }
+            // 逐帧用采样级播放时间更新当前行索引：不再依赖 0.5s 的 progressTimer，
+            // 只在行号真的变化时才写 @State，所以不会每帧重排整段歌词
+            .background(perFrameLyricTicker)
+        }
+    }
+
+    private var perFrameLyricTicker: some View {
+        TimelineView(.animation(paused: !library.isPlaying)) { ctx in
+            Color.clear
+                .onChange(of: ctx.date) { _, _ in
+                    let idx = lyricIndex(at: library.smoothPlaybackTime())
+                    if idx != liveLyricIndex { liveLyricIndex = idx }
+                }
+        }
+        .onChange(of: library.currentTime) { _, _ in
+            let idx = lyricIndex(at: library.smoothPlaybackTime())
+            if idx != liveLyricIndex { liveLyricIndex = idx }
+        }
+        .onChange(of: library.currentTrack?.id) { _, _ in
+            liveLyricIndex = lyricIndex(at: library.smoothPlaybackTime())
         }
     }
 
@@ -545,16 +1112,72 @@ struct ContentView: View {
         return 1.0 - min(0.85, e * 0.9)
     }
 
+    /// 指针（面板坐标）→ 行号。
+    /// 关键：`lyricMids` 是 GeometryReader 在 `.offset(y: cascade)` 之前测的，但实测（相邻行间距 67pt
+    /// = 布局 54pt + cascade 13pt，且第 8 行后回到 55pt）表明它返回的已经是**含位移的视觉位置**。
+    /// 所以这里直接比较，绝不能再叠加 cascade；行高按 scaleEffect 的系数折算。
+    private func lyricHitIndex(at point: CGPoint) -> Int? {
+        var best: (index: Int, distance: CGFloat)? = nil
+        for (index, mid) in lyricMids {
+            let scale = CGFloat(1.0 - Double(min(abs(index - liveLyricIndex), 8)) * 0.012)
+            let height = (lyricHeights[index] ?? 34) * scale
+            let distance = abs(mid - point.y)
+            guard distance <= height / 2 else { continue }
+            if best == nil || distance < best!.distance { best = (index, distance) }
+        }
+        return best?.index
+    }
+
     // 当前应高亮的歌词行索引（按播放时间定位；整轨 CUE 歌要加上 startOffset）
     // 提前 0.5 秒高亮：下一句在其时间戳前 0.5s 就开始显示
-    private var currentLyricIndex: Int {
+    // lyricOffset：用户微调（正数=歌词提前）
+    // 用采样级时间传入，避免依赖 0.5s 的 progressTimer 造成半秒跳一下
+    private func lyricIndex(at playbackTime: Double) -> Int {
         guard let lines = library.currentTrack?.lyrics, !lines.isEmpty else { return 0 }
-        let time = library.currentTime + (library.currentTrack?.startOffset ?? 0) + 0.5
+        let time = playbackTime + (library.currentTrack?.startOffset ?? 0) + 0.5 + library.lyricOffset
         var idx = 0
         for (i, line) in lines.enumerated() where line.time <= time {
             idx = i
         }
         return idx
+    }
+
+    /// 点击歌词：跳到该句并开始播放。
+    /// 目标时刻 = 该句时间戳 − 分轨偏移 − 用户歌词偏移 − 0.5s（0.5s 是当前行高亮的提前量，
+    /// 减掉它才能让这句在 seek 后立刻成为「当前行」）
+    private func playFromLyricLine(_ index: Int) {
+        guard let track = library.currentTrack,
+              let lines = track.lyrics, index < lines.count else { return }
+        let target = lines[index].time - track.startOffset - library.lyricOffset - 0.5
+        library.seek(to: max(0, target))
+        if !library.isPlaying { library.togglePlay() }
+    }
+
+    /// 当前行的结束时间（下一行的时间戳；最后一行给 4 秒兜底）
+    private func lineEndTime(for index: Int) -> Double {
+        guard let lines = library.currentTrack?.lyrics, index < lines.count else { return 0 }
+        if index + 1 < lines.count { return lines[index + 1].time }
+        return lines[index].time + 4.0
+    }
+
+
+    /// 左上角状态信息（扫描结果 / 歌词补齐）：出现后 5s 自动淡出。
+    /// 每次消息更新都会重置计时，所以扫描进行中的进度不会中途消失，
+    /// 而"扫描完成：…" / "补齐歌词完成：…" 这类结果 5 秒后自动隐藏。
+    private func showStatusTemporarily() {
+        statusHideTask?.cancel()
+        guard !library.statusMessage.isEmpty else {
+            withAnimation(.easeOut(duration: 0.2)) { statusVisible = false }
+            return
+        }
+        if !statusVisible {
+            withAnimation(.easeOut(duration: 0.2)) { statusVisible = true }
+        }
+        statusHideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.25)) { statusVisible = false }
+        }
     }
 
     private var statusBar: some View {
@@ -578,6 +1201,29 @@ struct ContentView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 24)
         .padding(.bottom, 8)
+    }
+}
+
+// MARK: - 旋转背景（独立叶子视图）
+
+/// 背景封面 + 缓慢旋转。角度在**这个视图内部**订阅，
+/// 避免 30fps 的 angle 变化把整个主界面（列表、播放栏）每帧重算。
+/// `.drawingGroup()` 把「模糊 + 缩放」栅格化一次，之后每帧只做 GPU 变换。
+private struct RotatingArtworkBackground: View {
+    let artwork: NSImage
+    @ObservedObject private var rotation = BackgroundRotation.shared
+
+    var body: some View {
+        Image(nsImage: artwork)
+            .resizable()
+            .scaledToFill()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .blur(radius: 22)
+            .overlay(Color.black.opacity(0.22))
+            .scaleEffect(1.5)
+            .rotationEffect(.degrees(rotation.angle))
+            .drawingGroup()
+            .ignoresSafeArea()
     }
 }
 
@@ -624,8 +1270,6 @@ struct TopBar: View {
     @ObservedObject var library: AudioLibrary
     @AppStorage("nightMode") private var nightMode = true
     @State private var showVersion = false
-    @Environment(\.openWindow) private var openWindow
-    @Environment(\.dismissWindow) private var dismissWindow
     @AppStorage("settingsWindowOpen") private var settingsWindowOpen = false
     private var theme: AppTheme { nightMode ? .night : .day }
 
@@ -674,12 +1318,18 @@ struct TopBar: View {
                     Text("扫描音乐")
                 }
                 .padding(.horizontal, 14)
-                .padding(.vertical, 7)
+                .frame(height: 34)
                 .glassEffect(in: Capsule())
                 .contentShape(Capsule())
                 .onTapGesture {
                     library.chooseFolder()
                 }
+                .background(
+                    GeometryReader { g in
+                        Color.clear.preference(key: ScanButtonFrameKey.self,
+                                               value: g.frame(in: .global))
+                    }
+                )
                 .help("扫描音乐")
 
                 Button {
@@ -713,20 +1363,38 @@ struct TopBar: View {
                 .buttonStyle(.plain)
                 .help(nightMode ? "切换到白天模式" : "切换到夜晚模式")
 
-                Button {
-                    // 点击设置：已开则关闭，未开则打开（toggle）
-                    if settingsWindowOpen {
-                        dismissWindow(id: "settings")
-                    } else {
-                        openWindow(id: "settings")
+                // 播放列表：材质/尺寸与设置按钮一致，点击开关右侧队列浮层
+                Image(systemName: "list.bullet")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(theme.primaryText)
+                    .frame(width: 44, height: 34)
+                    .background {
+                        if library.queuePanelOpen {
+                            Capsule().fill(theme.selectionFill)
+                        }
                     }
-                } label: {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 13, weight: .medium))
-                }
-                .buttonStyle(.glass)
-                .controlSize(.large)
-                .help("设置")
+                    .glassEffect(in: Capsule())
+                    .contentShape(Capsule())
+                    .onTapGesture {
+                        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                            library.queuePanelOpen.toggle()
+                        }
+                    }
+                    .help("播放列表")
+
+                // 设置：与扫描胶囊、日夜切换同一高度（34）的玻璃胶囊
+                Image(systemName: "gearshape")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(theme.primaryText)
+                    .frame(width: 44, height: 34)
+                    .glassEffect(in: Capsule())
+                    .contentShape(Capsule())
+                    .onTapGesture {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            settingsWindowOpen.toggle()
+                        }
+                    }
+                    .help("设置")
             }
         }
     }
@@ -734,154 +1402,7 @@ struct TopBar: View {
 
 // MARK: - 设置窗口
 
-struct SettingsWindowConfigurator: NSViewRepresentable {
-    func makeNSView(context: Context) -> FloatingWindowConfiguratorView {
-        let view = FloatingWindowConfiguratorView()
-        view.onAttach = { window in
-            window.isOpaque = false
-            window.backgroundColor = .clear
-            window.hasShadow = true
-            // 固定：不可拖动（isMovable=false），并定位到主窗口右上角设置按钮下方
-            window.isMovableByWindowBackground = false
-            window.isMovable = false
-            // 全屏时也显示在声潮主界面上（加入所有 Space + 全屏辅助 + 浮层级别）
-            window.level = .floating
-            window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-            window.titlebarAppearsTransparent = true
-            window.titleVisibility = .hidden
-            window.titlebarSeparatorStyle = .none
-            window.styleMask.remove(.titled)
-            window.styleMask.remove(.fullSizeContentView)
-            window.standardWindowButton(.closeButton)?.isHidden = true
-            window.standardWindowButton(.miniaturizeButton)?.isHidden = true
-            window.standardWindowButton(.zoomButton)?.isHidden = true
-            // 定位：设置窗口右边缘 = 主窗口内容面板右边缘；
-            // 上边缘 = 设置按钮下边（56pt）+ 下方 14pt = 70
-            if let main = NSApp.windows.first(where: { $0 != window && $0.isVisible }),
-               let content = main.contentView {
-                // contentView 的屏幕坐标 = 大圆角矩形内容面板的实际边界
-                let contentFrame = main.convertToScreen(content.bounds)
-                let w = window.frame.width
-                let h = window.frame.height
-                let x = contentFrame.maxX - w
-                let y = contentFrame.maxY - h - 70
-                window.setFrameOrigin(NSPoint(x: x, y: y))
-            }
-        }
-        return view
-    }
 
-    func updateNSView(_ nsView: FloatingWindowConfiguratorView, context: Context) {}
-}
-
-struct SettingsView: View {
-    @ObservedObject private var library = AudioLibrary.shared
-    @AppStorage("nightMode") private var nightMode = true
-    @AppStorage("energySaving") private var energySaving = false
-    @AppStorage("dynamicCoverEnabled") private var dynamicCoverEnabled = true
-    @AppStorage("cover3DEnabled") private var cover3DEnabled = false
-    @AppStorage("settingsWindowOpen") private var settingsWindowOpen = false
-    @Environment(\.dismissWindow) private var dismissWindow
-    @State private var hoveringClose = false
-    @State private var hoverReady = false
-    private var theme: AppTheme { nightMode ? .night : .day }
-
-    var body: some View {
-        VStack(spacing: 18) {
-            // 行 1：节能模式（文字左、开关右）
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("节能模式")
-                        .foregroundStyle(theme.primaryText)
-                    Text("关闭背景专辑封面旋转")
-                        .font(.caption)
-                        .foregroundStyle(theme.secondaryText)
-                }
-                Spacer(minLength: 12)
-                Toggle("", isOn: $energySaving)
-                    .toggleStyle(.switch)
-                    .tint(.blue)
-                    .accentColor(.blue)
-                    .help("节能模式")
-                    .onChange(of: energySaving) { _, newValue in
-                        if newValue { cover3DEnabled = false }  // 节能开启时自动关闭 3D 封面
-                    }
-            }
-
-            // 行 2：动态封面
-            HStack(spacing: 12) {
-                Text("动态封面")
-                    .foregroundStyle(theme.primaryText)
-                Spacer(minLength: 12)
-                Toggle("", isOn: $dynamicCoverEnabled)
-                    .toggleStyle(.switch)
-                    .tint(.blue)
-                    .accentColor(.blue)
-                    .help("动态封面")
-                    .onChange(of: dynamicCoverEnabled) { _, newValue in
-                        if newValue { cover3DEnabled = false }
-                    }
-            }
-
-            // 行 3：3D 封面
-            HStack(spacing: 12) {
-                Text("3D 封面")
-                    .foregroundStyle(theme.primaryText)
-                Spacer(minLength: 12)
-                Toggle("", isOn: $cover3DEnabled)
-                    .toggleStyle(.switch)
-                    .tint(.blue)
-                    .accentColor(.blue)
-                    .help("3D 封面")
-                    .onChange(of: cover3DEnabled) { _, newValue in
-                        if newValue { dynamicCoverEnabled = false }
-                    }
-            }
-        }
-        .padding(20)
-        .frame(width: 300)
-        .glassEffect(theme.glass, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(alignment: .topTrailing) {
-            closeButton
-        }
-        .padding(8)
-        .background(SettingsWindowConfigurator())
-    }
-
-    // 关闭按钮：与悬浮窗一致（红点 + x，鼠标靠近出现、远离消失）
-    private var closeButton: some View {
-        Button {
-            dismissWindow(id: "settings")
-        } label: {
-            Circle()
-                .fill(Color(red: 1.0, green: 0.373, blue: 0.341))
-                .frame(width: 12, height: 12)
-                .overlay(
-                    Image(systemName: "xmark")
-                        .font(.system(size: 6.5, weight: .bold))
-                        .foregroundStyle(Color(red: 0.42, green: 0.05, blue: 0.05))
-                )
-                .opacity(hoveringClose ? 1 : 0)
-        }
-        .buttonStyle(.plain)
-        .frame(width: 28, height: 28)
-        .background(HoverDetector { hoveringClose = hoverReady && $0 })
-        .animation(.easeInOut(duration: 0.15), value: hoveringClose)
-        .padding(3)
-        .help("关闭设置")
-        // 挂载 0.5s 后才启用 hover 检测（避免窗口出现瞬间误触发鼠标进入导致闪现）
-        .onAppear {
-            settingsWindowOpen = true
-            hoverReady = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                hoverReady = true
-            }
-        }
-        .onDisappear {
-            settingsWindowOpen = false
-        }
-    }
-}
 
 // MARK: - 侧边栏
 
@@ -963,7 +1484,7 @@ struct Sidebar: View {
             .padding(14)
         }
         .frame(width: 210)
-        .glassEffect(theme.glass, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .glassEffect(theme.barGlass, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .alert("新建播放列表", isPresented: $showNewPlaylistAlert) {
             TextField("播放列表名称", text: $newPlaylistName)
             Button("创建") {
@@ -1066,15 +1587,18 @@ struct Sidebar: View {
 
 struct MainArea: View {
     @ObservedObject var library: AudioLibrary
+    var hero: Namespace.ID
+    var searchHero: Namespace.ID
     let selectedSection: String
     @AppStorage("nightMode") private var nightMode = true
+    @AppStorage("albumViewMode") private var albumViewMode = "grid"
     private var theme: AppTheme { nightMode ? .night : .day }
 
     var body: some View {
         Group {
             switch selectedSection {
             case "歌曲":
-                SongListView(library: library)
+                SongListView(library: library, hero: searchHero)
             case "最近播放":
                 RecentListView(library: library)
             case "艺术家":
@@ -1084,17 +1608,222 @@ struct MainArea: View {
             case "播放列表":
                 PlaylistView(library: library)
             default:
+                // 专辑详情优先于专辑夹：夹内点专辑要能立刻进入，
+                // 返回（清空 selectedAlbum）后会回到夹内网格（selectedFolder 仍保留）
                 if let album = library.selectedAlbum {
                     AlbumDetailView(album: album, library: library)
+                        .transition(.opacity)
+                } else if let folder = library.selectedFolder {
+                    FolderDetailView(folderID: folder.id, library: library, hero: hero)
+                        .transition(.opacity)
                 } else if library.albums.isEmpty {
                     EmptyLibraryView(library: library)
+                        .transition(.opacity)
                 } else {
-                    AlbumGridView(library: library)
+                    if albumViewMode == "flow" {
+                        // 用负内边距把这层撑满整个窗口（侧边栏浮在上面）
+                        CoverFlowView(library: library, hero: hero)
+                            .padding(.leading, -226)
+                            .padding(.trailing, -14)
+                            .transition(.opacity)
+                    } else {
+                        AlbumGridView(library: library, hero: hero)
+                            .transition(.opacity)
+                    }
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .glassEffect(theme.glass, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+}
+
+// MARK: - 专辑夹内视图
+
+extension Notification.Name {
+    static let collapseFolder = Notification.Name("shengchao.collapseFolder")
+}
+
+struct FolderDetailView: View {
+    let folderID: UUID
+    @ObservedObject var library: AudioLibrary
+    var hero: Namespace.ID
+    @AppStorage("nightMode") private var nightMode = true
+    private var theme: AppTheme { nightMode ? .night : .day }
+    static let flightDuration: Double = 0.5
+    @State private var cardRects: [String: CGRect] = [:]
+
+    private var flightActive: Bool { library.albumFlight != nil }
+
+    private var folder: AlbumFolder? { library.albumFolders.first { $0.id == folderID } }
+
+    private var members: [AlbumGroup] {
+        guard let folder else { return [] }
+        let keyed = Dictionary(library.albums.map { (AudioLibrary.albumKey($0), $0) },
+                               uniquingKeysWith: { a, _ in a })
+        return folder.albumKeys.compactMap { keyed[$0] }.sorted { $0.name < $1.name }
+    }
+
+    /// 返回：封面从网格位置飞回专辑夹图标里各自那一层
+    private func collapseAndExit() {
+        let src = library.folderSourceFrame
+        guard src != .zero, !cardRects.isEmpty else {
+            withAnimation(.easeInOut(duration: 0.22)) { library.selectedFolder = nil }
+            return
+        }
+        var items: [AlbumFlightItem] = []
+        for (index, album) in members.enumerated() {
+            let key = AudioLibrary.albumKey(album)
+            guard let from = cardRects[key] else { continue }
+            let layer = CGFloat(min(index, 2))
+            let side = src.width
+            let to = CGRect(x: src.minX + layer * side * 0.038,
+                            y: src.minY - layer * side * 0.030,
+                            width: side, height: side)
+            items.append(AlbumFlightItem(id: key, artwork: album.artwork,
+                                         name: album.name, from: from, to: to,
+                                         fromRotation: 0,
+                                         toRotation: Double(layer) * 3.2 - 3.2))
+        }
+        guard !items.isEmpty else {
+            withAnimation(.easeInOut(duration: 0.22)) { library.selectedFolder = nil }
+            return
+        }
+        var flight = AlbumFlight(folderID: folderID, items: items)
+        library.albumFlight = flight            // 先按起点（各专辑在网格中的位置）绘制
+        // 立刻切回主界面：飞行封面画在根视图上，会继续飞回专辑夹图标，
+        // 不用等动画结束才露出主界面
+        withAnimation(.easeInOut(duration: 0.22)) {
+            library.selectedFolder = nil
+        }
+        DispatchQueue.main.async {
+            flight.flying = true
+            library.albumFlight = flight
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.flightDuration + 0.05) {
+                library.albumFlight = nil
+            }
+        }
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    header
+                    // 非懒加载：所有卡片都会渲染并上报封面矩形，
+                    // 首屏之外（需要滚动才看得到）的专辑同样参与飞出动画
+                    eagerGrid(width: geo.size.width)
+                }
+                .padding(18)
+            }
+            .onPreferenceChange(AlbumCoverRectKey.self) { frames in
+                cardRects = frames
+                guard var flight = library.albumFlight, !flight.flying, !frames.isEmpty else { return }
+                flight.items = flight.items.map { item in
+                    var it = item
+                    it.to = frames[item.id] ?? item.from
+                    return it
+                }
+                library.albumFlight = flight
+                DispatchQueue.main.async {
+                    var f = flight
+                    f.flying = true
+                    library.albumFlight = f
+                    DispatchQueue.main.asyncAfter(deadline: .now() + Self.flightDuration + 0.05) {
+                        if library.albumFlight?.id == f.id { library.albumFlight = nil }
+                    }
+                }
+            }
+            .background(ScrollbarStyler())
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 10) {
+            Button {
+                collapseAndExit()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(theme.primaryText)
+                    .frame(width: 30, height: 30)
+                    .background(theme.secondaryText.opacity(0.14), in: Circle())
+            }
+            .buttonStyle(.plain)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(folder?.name ?? "专辑夹")
+                    .font(.largeTitle.weight(.bold))
+                    .foregroundStyle(theme.primaryText)
+                Text("\(members.count) 张专辑 · \(members.reduce(0) { $0 + $1.tracks.count }) 首歌曲")
+                    .font(.subheadline)
+                    .foregroundStyle(theme.secondaryText)
+            }
+            Spacer()
+
+            Button {
+                if let folder { library.playFolder(folder: folder) }
+            } label: {
+                Label("播放全部", systemImage: "play.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(theme.primaryText)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(theme.secondaryText.opacity(0.14), in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    /// 列数与列宽：宽度来自 ScrollView 外层（稳定，不会因内容自适应而反馈放大）
+    private func gridConfig(width: CGFloat) -> (count: Int, itemWidth: CGFloat) {
+        let spacing: CGFloat = 16, minW: CGFloat = 160, maxW: CGFloat = 220
+        let usable = max(200, width - 36)      // 左右各 18pt 内边距
+        let n = max(1, Int((usable + spacing) / (minW + spacing)))
+        let w = min(maxW, (usable - spacing * CGFloat(max(0, n - 1))) / CGFloat(n))
+        return (n, w)
+    }
+
+    private func eagerGrid(width: CGFloat) -> some View {
+        let cfg = gridConfig(width: width)
+        let rows = stride(from: 0, to: members.count, by: cfg.count).map {
+            Array(members[$0..<min($0 + cfg.count, members.count)])
+        }
+        return VStack(alignment: .leading, spacing: 16) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                HStack(alignment: .top, spacing: 16) {
+                    ForEach(row) { album in
+                        albumCell(album).frame(width: cfg.itemWidth)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func albumCell(_ album: AlbumGroup) -> some View {
+        AlbumCard(album: album,
+                  onPlay: { library.playAlbum(album) },
+                  lyricsProgress: library.lyricsDownloadAlbumID == album.id
+                      ? library.lyricsProgress : nil,
+                  heroNamespace: hero,
+                  measureCoverRect: true)
+            .opacity(flightActive ? 0 : 1)
+            .contentShape(Rectangle())
+            .onTapGesture { library.selectedAlbum = album }
+            .contextMenu {
+                Button("从专辑夹移出") {
+                    withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
+                        library.removeAlbumFromFolders(album)
+                    }
+                }
+                Button {
+                    Task { await library.downloadLyrics(for: album) }
+                } label: {
+                    Label("添加歌词…", systemImage: "text.quote")
+                }
+                .disabled(library.lyricsDownloading)
+            }
     }
 }
 
@@ -1140,12 +1869,20 @@ struct EmptyLibraryView: View {
 
 struct AlbumGridView: View {
     @ObservedObject var library: AudioLibrary
+    var hero: Namespace.ID
     @AppStorage("nightMode") private var nightMode = true
     private var theme: AppTheme { nightMode ? .night : .day }
 
-    private let columns = [
-        GridItem(.adaptive(minimum: 160, maximum: 220), spacing: 16)
-    ]
+    private let columns = [GridItem(.adaptive(minimum: 160, maximum: 220), spacing: 16)]
+
+    @State private var folderFrames: [UUID: CGRect] = [:]
+    @State private var scrollRef = ScrollRef()
+    @State private var dragActive = false
+    @State private var dragMonitor: Any?
+    @State private var autoScrollDir = 0
+    @State private var autoScrollTask: Task<Void, Never>?
+    @State private var renameTarget: AlbumFolder?
+    @State private var renameText = ""
 
     var body: some View {
         ScrollView {
@@ -1163,37 +1900,247 @@ struct AlbumGridView: View {
                 }
 
                 LazyVGrid(columns: columns, spacing: 16) {
-                    ForEach(library.albums) { album in
-                        AlbumCard(album: album, onPlay: {
-                            library.playAlbum(album)
-                        })
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            library.selectedAlbum = album
-                        }
-                        .contextMenu {
-                            Button {
-                                library.chooseCustomArtwork(for: album.id)
-                            } label: {
-                                Label("更换封面…", systemImage: "photo")
-                            }
-                            Button {
-                                Task { await library.downloadLyrics(for: album) }
-                            } label: {
-                                if library.lyricsDownloading && library.lyricsDownloadAlbumID == album.id {
-                                    Label("正在添加歌词…", systemImage: "arrow.down.circle")
-                                } else {
-                                    Label("添加歌词…", systemImage: "text.quote")
-                                }
-                            }
-                            .disabled(library.lyricsDownloading)
+                    ForEach(library.displayEntries) { entry in
+                        switch entry {
+                        case .album(let album):
+                            albumCell(album)
+                        case .folder(let folder, let members):
+                            folderCell(folder, members)
                         }
                     }
                 }
             }
             .padding(18)
+            // 把外层 NSScrollView 交给 drag 自动滚动使用（之前漏了这一步，scrollRef 一直是 nil）
+            .background(ScrollCatcher { sv in
+                scrollRef.view = sv
+                // 从专辑/专辑夹退回时恢复原来的滚动位置。
+                // 刚建好时内容高度还没算完，直接 scroll 会被夹到最大值，所以稍等一拍再恢复一次。
+                restoreMainGridScroll(sv, attempts: 3)
+            })
+        }
+        // 拖拽到上/下边缘时自动滚动：只在拖动过程中插入这两条透明接收区
+        .overlay(alignment: .top) { if dragActive && !library.isQueueDragActive { autoScrollZone(dir: -1) } }
+        // 底部自动滚动区要抬到播放栏之上（播放栏覆盖了窗口底部 96pt，否则拖到那里会点到播放栏）
+        .overlay(alignment: .bottom) { if dragActive && !library.isQueueDragActive { autoScrollZone(dir: 1).padding(.bottom, 96) } }
+        .onChange(of: autoScrollDir) { dir in startAutoScroll(dir) }
+        .onAppear {
+            dragMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp]) { e in
+                let active = (e.type == .leftMouseDragged)
+                if dragActive != active { dragActive = active }
+                return e
+            }
+        }
+        .onDisappear {
+            // 离开主网格（进专辑/专辑夹）时记住滚动位置
+            if let sv = scrollRef.view {
+                library.mainGridScrollY = sv.contentView.bounds.origin.y
+            }
+            autoScrollTask?.cancel()
+            if let m = dragMonitor { NSEvent.removeMonitor(m) }
+            dragMonitor = nil
+        }
+        .onPreferenceChange(FolderFrameKey.self) { frames in
+            folderFrames = frames
         }
         .background(ScrollbarStyler())
+        .alert("重命名专辑夹", isPresented: renameAlertBinding) {
+            TextField("专辑夹名称", text: $renameText)
+            Button("取消", role: .cancel) { renameTarget = nil }
+            Button("确定") {
+                let name = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let f = renameTarget, !name.isEmpty {
+                    library.renameFolder(f.id, to: name)
+                }
+                renameTarget = nil
+            }
+        }
+    }
+
+    /// 恢复主网格滚动位置：内容布局完成后才滚得动，所以重试几次
+    private func restoreMainGridScroll(_ sv: NSScrollView, attempts: Int) {
+        let y = library.mainGridScrollY
+        guard y > 1 else { return }
+        if abs(sv.contentView.bounds.origin.y - y) <= 1 { return }
+        sv.contentView.scroll(to: NSPoint(x: sv.contentView.bounds.origin.x, y: y))
+        sv.reflectScrolledClipView(sv.contentView)
+        guard attempts > 0 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak sv] in
+            guard let sv else { return }
+            if abs(sv.contentView.bounds.origin.y - y) > 1 {
+                restoreMainGridScroll(sv, attempts: attempts - 1)
+            }
+        }
+    }
+
+    // MARK: 单元格
+
+    @ViewBuilder
+    private func albumCell(_ album: AlbumGroup) -> some View {
+        AlbumCard(album: album,
+                  onPlay: { library.playAlbum(album) },
+                  lyricsProgress: library.lyricsDownloadAlbumID == album.id ? library.lyricsProgress : nil,
+                  onDropAlbumKey: { key in mergeDragged(key, into: album) })
+            .contentShape(Rectangle())
+            .onTapGesture { library.selectedAlbum = album }
+            .contextMenu {
+                Button {
+                    library.chooseCustomArtwork(for: album.id)
+                } label: {
+                    Label("更换封面…", systemImage: "photo")
+                }
+                Button {
+                    Task { await library.downloadLyrics(for: album) }
+                } label: {
+                    if library.lyricsDownloading && library.lyricsDownloadAlbumID == album.id {
+                        Label("正在添加歌词…", systemImage: "arrow.down.circle")
+                    } else {
+                        Label("添加歌词…", systemImage: "text.quote")
+                    }
+                }
+                .disabled(library.lyricsDownloading)
+                if library.albumFolders.contains(where: { $0.albumKeys.contains(AudioLibrary.albumKey(album)) }) {
+                    Divider()
+                    Button("移出专辑夹") {
+                        withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
+                            library.removeAlbumFromFolders(album)
+                        }
+                    }
+                }
+            }
+    }
+
+    @ViewBuilder
+    private func folderCell(_ folder: AlbumFolder, _ members: [AlbumGroup]) -> some View {
+        AlbumFolderCard(folder: folder, members: members,
+                        theme: theme,
+                        hero: hero,
+                        onOpen: { openFolder(folder) },
+                        onPlayAll: { library.playFolder(folder: folder) },
+                        onDropAlbumKey: { key in addDragged(key, to: folder) })
+            // 该夹正在收拢动画中：网格里先隐藏这张夹卡片，
+            // 等封面飞回来落位、动画结束再显示，避免和飞行封面重影
+            .opacity(library.albumFlight?.folderID == folder.id ? 0 : 1)
+            .contentShape(Rectangle())
+            .onTapGesture { openFolder(folder) }
+            .contextMenu {
+                Button { openFolder(folder) } label: { Label("打开专辑夹", systemImage: "folder") }
+                Button {
+                    renameTarget = folder
+                    renameText = folder.name
+                } label: {
+                    Label("重命名…", systemImage: "pencil")
+                }
+                Button {
+                    library.playFolder(folder: folder)
+                } label: {
+                    Label("播放全部", systemImage: "play.fill")
+                }
+                Divider()
+                Button(role: .destructive) {
+                    withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
+                        library.dissolveFolder(folder.id)
+                    }
+                } label: {
+                    Label("解散专辑夹", systemImage: "folder.badge.minus")
+                }
+            }
+    }
+
+    private func openFolder(_ folder: AlbumFolder) {
+        let src = folderFrames[folder.id] ?? .zero
+        library.folderSourceFrame = src        // 返回动画要用这个起点
+        let keyed = Dictionary(library.albums.map { (AudioLibrary.albumKey($0), $0) },
+                               uniquingKeysWith: { a, _ in a })
+        let members = folder.albumKeys.compactMap { keyed[$0] }.sorted { $0.name < $1.name }
+        if src != .zero, !members.isEmpty {
+            let items = members.enumerated().map { index, album -> AlbumFlightItem in
+                let layer = CGFloat(min(index, 2))
+                // 堆叠封面位于卡片顶部的正方形区域（宽度 = 卡片宽度），逐层偏移 (5, -4)
+                let side = src.width
+                let from = CGRect(x: src.minX + layer * side * 0.038,
+                                  y: src.minY - layer * side * 0.030,
+                                  width: side, height: side)
+                return AlbumFlightItem(id: AudioLibrary.albumKey(album),
+                                       artwork: album.artwork,
+                                       name: album.name,
+                                       from: from,
+                                       to: nil,
+                                       fromRotation: Double(layer) * 3.2 - 3.2,
+                                       toRotation: 0)
+            }
+            library.albumFlight = AlbumFlight(folderID: folder.id, items: items)
+        }
+        withAnimation(.easeInOut(duration: 0.2)) {
+            library.selectedAlbum = nil
+            library.selectedFolder = folder
+        }
+    }
+
+    private func mergeDragged(_ key: String, into album: AlbumGroup) {
+        // 拖到专辑上的是队列里的歌 → 视为"拖出播放列表"，从队列删除
+        if let trackID = TrackDragPayload.id(from: key) {
+            withAnimation(.easeInOut(duration: 0.2)) { library.removeFromQueue(trackID) }
+            return
+        }
+        guard let source = library.albums.first(where: { AudioLibrary.albumKey($0) == key }) else { return }
+        withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
+            library.mergeAlbum(source, into: album)
+        }
+    }
+
+    private func addDragged(_ key: String, to folder: AlbumFolder) {
+        if let trackID = TrackDragPayload.id(from: key) {
+            withAnimation(.easeInOut(duration: 0.2)) { library.removeFromQueue(trackID) }
+            return
+        }
+        guard let source = library.albums.first(where: { AudioLibrary.albumKey($0) == key }) else { return }
+        withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
+            library.addAlbum(source, toFolder: folder.id)
+        }
+    }
+
+    private var renameAlertBinding: Binding<Bool> {
+        Binding(get: { renameTarget != nil }, set: { if !$0 { renameTarget = nil } })
+    }
+
+    private func autoScrollZone(dir: Int) -> some View {
+        Color.clear
+            .frame(maxWidth: .infinity)
+            .frame(height: 56)
+            .contentShape(Rectangle())
+            .onDrop(of: [.text], isTargeted: Binding(
+                get: { autoScrollDir == dir },
+                set: { v in
+                    if v {
+                        autoScrollDir = dir
+                    } else if autoScrollDir == dir {
+                        autoScrollDir = 0
+                    }
+                })) { _ in false }
+    }
+
+    private func startAutoScroll(_ dir: Int) {
+        autoScrollTask?.cancel()
+        // 拖动的是播放列表里的曲目 → 主界面不跟着滚
+        guard !library.isQueueDragActive, dir != 0, let sv = scrollRef.view else { return }
+        let clip = sv.contentView
+        let flipped = clip.isFlipped
+        autoScrollTask = Task { @MainActor in
+            var elapsed = 0.0
+            while !Task.isCancelled && autoScrollDir == dir {
+                let speed = 4.0 + min(elapsed / 0.25, 1.0) * 5.0
+                var proposed = clip.bounds
+                proposed.origin.y += (flipped ? 1 : -1) * CGFloat(dir) * speed
+                let allowed = clip.constrainBoundsRect(proposed)
+                if abs(allowed.origin.y - clip.bounds.origin.y) > 0.01 {
+                    clip.scroll(to: allowed.origin)
+                    sv.reflectScrolledClipView(clip)
+                }
+                elapsed += 1.0 / 60.0
+                try? await Task.sleep(nanoseconds: 16_000_000)
+            }
+        }
     }
 }
 
@@ -1202,15 +2149,43 @@ struct AlbumGridView: View {
 struct AlbumCard: View {
     let album: AlbumGroup
     var onPlay: () -> Void = {}
+    /// 正在为该专辑添加歌词时的进度（0…1）；nil 表示没有进行中的任务
+    var lyricsProgress: Double? = nil
+    /// 有别的专辑被拖到这张卡片上时回调（参数是拖拽源专辑的稳定键）
+    var onDropAlbumKey: ((String) -> Void)? = nil
+    /// 有值时，封面参与「专辑夹 → 网格」的 hero 过渡
+    var heroNamespace: Namespace.ID? = nil
+    /// true = 作为 hero 的源（专辑夹图标里的那一层）；false = 目标端
+    var heroIsSource: Bool = false
+    /// 是否上报封面矩形（只有专辑夹内视图需要；主网格上报 100 个会拖慢滚动）
+    var measureCoverRect: Bool = false
+    @State private var isDropTarget = false
     @AppStorage("nightMode") private var nightMode = true
     private var theme: AppTheme { nightMode ? .night : .day }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            CoverArtwork(artwork: album.artwork, fallbackName: album.name, size: 44)
-                .frame(maxWidth: .infinity)
-                .aspectRatio(1, contentMode: .fit)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            Group {
+                // hero 修饰符要挂在「最终的 frame/clip 之后」，否则参与形变的是内容原始尺寸，
+                // 飞行途中只有位移、没有尺寸变化
+                let cover = CoverArtwork(artwork: album.artwork, fallbackName: album.name, size: 44)
+                    .frame(maxWidth: .infinity)
+                    .aspectRatio(1, contentMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .background(
+                        Group {
+                            if measureCoverRect {
+                                GeometryReader { g in
+                                    Color.clear.preference(
+                                        key: AlbumCoverRectKey.self,
+                                        value: [AudioLibrary.albumKey(album): g.frame(in: .global)]
+                                    )
+                                }
+                            }
+                        }
+                    )
+                cover
+            }
                 .overlay(alignment: .bottomTrailing) {
                     Button(action: onPlay) {
                         Image(systemName: "play.circle.fill")
@@ -1221,6 +2196,23 @@ struct AlbumCard: View {
                     .buttonStyle(.plain)
                 }
                 .shadow(color: .black.opacity(0.25), radius: 10, y: 4)
+                // 添加歌词进度：封面底部一条细进度条，完成/取消后自动消失
+                .overlay(alignment: .bottom) {
+                    if let progress = lyricsProgress {
+                        GeometryReader { g in
+                            ZStack(alignment: .leading) {
+                                Rectangle()
+                                    .fill(.black.opacity(0.35))
+                                Rectangle()
+                                    .fill(Color(red: 0.30, green: 0.85, blue: 0.38))   // 明亮草绿
+                                    .frame(width: max(0, min(1, progress)) * g.size.width)
+                            }
+                        }
+                        .frame(height: 4)          // 贴着封面底边，不留内边距
+                        .animation(.easeOut(duration: 0.25), value: progress)
+                        .transition(.opacity)
+                    }
+                }
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(album.name)
@@ -1233,6 +2225,131 @@ struct AlbumCard: View {
                     .lineLimit(1)
             }
         }
+        // 拖动这张专辑 → 拖到另一张专辑/专辑夹上即可合并
+        .onDrag {
+            NSItemProvider(object: AudioLibrary.albumKey(album) as NSString)
+        }
+        .onDrop(of: [.text], isTargeted: Binding(
+            get: { isDropTarget },
+            set: { isDropTarget = $0 && onDropAlbumKey != nil }
+        )) { providers in
+            guard let provider = providers.first,
+                  AudioLibrary.albumKey(album) != "",
+                  let handler = onDropAlbumKey else { return false }
+            _ = provider.loadObject(ofClass: NSString.self) { object, _ in
+                guard let key = object as? String else { return }
+                DispatchQueue.main.async { handler(key) }
+            }
+            return true
+        }
+        .overlay {
+            if isDropTarget {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.accentColor, lineWidth: 2.5)
+                    .padding(-4)
+                    .transition(.opacity)
+            }
+        }
+        .scaleEffect(isDropTarget ? 1.03 : 1)
+        .animation(.spring(response: 0.3, dampingFraction: 0.7), value: isDropTarget)
+    }
+}
+
+// MARK: - 专辑夹卡片
+
+struct AlbumFolderCard: View {
+    let folder: AlbumFolder
+    let members: [AlbumGroup]
+    var theme: AppTheme
+    var hero: Namespace.ID
+    var onOpen: () -> Void = {}
+    var onPlayAll: () -> Void = {}
+    var onDropAlbumKey: ((String) -> Void)? = nil
+    /// 上报卡片在屏幕上的位置：展开动画要以此为起点
+    var onFrameChange: ((CGRect) -> Void)? = nil
+    @State private var isDropTarget = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // 封面尺寸跟随格子（原来写死 132，格宽一变图标就会"上移"）
+            GeometryReader { g in
+                let side = min(g.size.width, g.size.height)
+                ZStack {
+                    // 最多 3 张封面错位堆叠，形成"一叠唱片"的观感
+                    ForEach(Array(members.prefix(3).enumerated().reversed()), id: \.element.id) { index, album in
+                        CoverArtwork(artwork: album.artwork, fallbackName: album.name, size: 40)
+                            .frame(width: side, height: side)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .rotationEffect(.degrees(Double(index) * 3.2 - 3.2))
+                            .offset(x: CGFloat(index) * side * 0.038,
+                                    y: CGFloat(index) * -side * 0.030)
+                    }
+                    if members.isEmpty {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(theme.secondaryText.opacity(0.15))
+                            .frame(width: side, height: side)
+                    }
+                }
+                .frame(width: g.size.width, height: g.size.height)
+            }
+            .aspectRatio(1, contentMode: .fit)
+            .overlay(alignment: .bottomTrailing) {
+                HStack(spacing: 4) {
+                    Image(systemName: "folder.fill").font(.system(size: 10, weight: .bold))
+                    Text("\(members.count) 张").font(.system(size: 11, weight: .bold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(.black.opacity(0.55), in: Capsule())
+                .padding(8)
+            }
+            .overlay(alignment: .bottomLeading) {
+                Button(action: onPlayAll) {
+                    Image(systemName: "play.circle.fill")
+                        .font(.title)
+                        .foregroundStyle(.white.opacity(0.9))
+                        .padding(8)
+                }
+                .buttonStyle(.plain)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(folder.name)
+                    .font(.headline)
+                    .foregroundStyle(theme.primaryText)
+                    .lineLimit(1)
+                Text("\(members.count) 张专辑 · \(members.reduce(0) { $0 + $1.tracks.count }) 首")
+                    .font(.subheadline)
+                    .foregroundStyle(theme.secondaryText)
+                    .lineLimit(1)
+            }
+        }
+        .onDrop(of: [.text], isTargeted: $isDropTarget) { providers in
+            guard let provider = providers.first, let handler = onDropAlbumKey else { return false }
+            _ = provider.loadObject(ofClass: NSString.self) { object, _ in
+                guard let key = object as? String else { return }
+                DispatchQueue.main.async { handler(key) }
+            }
+            return true
+        }
+        .overlay {
+            if isDropTarget {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.accentColor, lineWidth: 2.5)
+                    .padding(-4)
+                    .transition(.opacity)
+            }
+        }
+        .scaleEffect(isDropTarget ? 1.03 : 1)
+        .animation(.spring(response: 0.3, dampingFraction: 0.7), value: isDropTarget)
+        // 上报卡片在屏幕上的位置（展开动画的起点）
+        .background(
+            GeometryReader { g in
+                Color.clear.preference(key: FolderFrameKey.self,
+                                       value: [folder.id: g.frame(in: .global)])
+            }
+        )
     }
 }
 
@@ -1246,7 +2363,8 @@ struct CoverArtwork: View {
     var body: some View {
         Group {
             if let artwork {
-                Image(nsImage: artwork)
+                // 走缩略图缓存：避免每次布局都对原始大图做实时缩放
+                Image(nsImage: CoverThumbCache.shared.thumbnail(for: artwork, maxDimension: 512))
                     .resizable()
                     .scaledToFill()
             } else {
@@ -1280,17 +2398,19 @@ func gradientFor(_ name: String) -> [Color] {
 /// corner × scale = visualCorner，clip 跟随缩放，无跳变、无切角。
 struct HeroCover: Animatable, ViewModifier {
     var progress: CGFloat  // 0 = 播放栏小封面形态，1 = 全屏大封面
+    /// 大封面边长（随窗口高度自适应，480–640pt）
+    var side: CGFloat = 578
     var animatableData: CGFloat {
         get { progress }
         set { progress = newValue }
     }
 
     func body(content: Content) -> some View {
-        let scale = (54.0 / 578.0) + (1.0 - 54.0 / 578.0) * progress
+        let scale = (54.0 / side) + (1.0 - 54.0 / side) * progress
         let visualCorner = 10.0 + (22.0 - 10.0) * progress  // 视觉圆角：10 → 22
         let corner = visualCorner / scale  // 缩放补偿：缩放后视觉圆角恒 = visualCorner
         return content
-            .frame(width: 578, height: 578)
+            .frame(width: side, height: side)
             .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
             .scaleEffect(scale)
     }
@@ -1389,6 +2509,10 @@ final class VideoPlayerNSView: NSView {
         playerLayer?.frame = bounds
     }
 
+    /// 不拦鼠标：视频层只负责显示，点击/拖动交给上层的 SwiftUI 手势
+    /// （否则悬浮窗在封面上按下拖不动）
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
     deinit {
         DynamicCoverManager.shared.detach()
         playerLayer?.removeFromSuperlayer()
@@ -1402,46 +2526,163 @@ struct AlbumDetailView: View {
     @ObservedObject var library: AudioLibrary
     @AppStorage("nightMode") private var nightMode = true
     private var theme: AppTheme { nightMode ? .night : .day }
+    /// 多碟专辑：当前查看的是第几张碟（nil = 碟列表）
+    @State private var selectedDisc: Int?
+
+    /// 按碟号分组（碟号缺失视为第 1 碟），组内保持专辑原本的曲序
+    private var discs: [(disc: Int, tracks: [AudioTrack])] {
+        let grouped = Dictionary(grouping: album.tracks) { $0.discNumber ?? 1 }
+        return grouped.keys.sorted().map { ($0, grouped[$0] ?? []) }
+    }
+
+    private var isMultiDisc: Bool { discs.count > 1 }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                HStack(spacing: 16) {
-                    Button {
-                        library.selectedAlbum = nil
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.title3.weight(.semibold))
-                            .foregroundStyle(theme.primaryText)
-                    }
-                    .buttonStyle(.glass)
-                    .controlSize(.large)
+                header
 
-                    CoverArtwork(artwork: album.artwork, fallbackName: album.name, size: 60)
-                        .frame(width: 90, height: 90)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(album.name)
-                            .font(.largeTitle.weight(.bold))
-                            .foregroundStyle(theme.primaryText)
-                        Text("\(album.artist) · \(album.tracks.count) 首")
-                            .font(.subheadline)
-                            .foregroundStyle(theme.secondaryText)
-                    }
-                    Spacer()
-                }
-
-                VStack(spacing: 6) {
-                    ForEach(album.tracks) { track in
-                        TrackRow(track: track, library: library)
+                if isMultiDisc, let disc = selectedDisc {
+                    discContent(disc)
+                } else if isMultiDisc {
+                    discList
+                } else {
+                    LazyVStack(spacing: 6) {
+                        ForEach(album.tracks) { track in
+                            TrackRow(track: track, library: library)
+                        }
                     }
                 }
             }
             .padding(18)
         }
         .background(ScrollbarStyler())
+        .onChange(of: album.id) { _ in selectedDisc = nil }
+    }
+
+    // 顶部：返回 / 封面 / 标题（多碟时标题下方显示碟数）
+    private var header: some View {
+        HStack(spacing: 16) {
+            Button {
+                if isMultiDisc, selectedDisc != nil {
+                    selectedDisc = nil            // 从碟内容退回碟列表
+                } else {
+                    library.selectedAlbum = nil
+                }
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(theme.primaryText)
+            }
+            .buttonStyle(.glass)
+            .controlSize(.large)
+
+            CoverArtwork(artwork: album.artwork, fallbackName: album.name, size: 60)
+                .frame(width: 90, height: 90)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(album.name)
+                    .font(.largeTitle.weight(.bold))
+                    .foregroundStyle(theme.primaryText)
+                Text(isMultiDisc
+                     ? "\(album.artist) · \(discs.count) 张 CD · \(album.tracks.count) 首"
+                     : "\(album.artist) · \(album.tracks.count) 首")
+                    .font(.subheadline)
+                    .foregroundStyle(theme.secondaryText)
+            }
+            Spacer()
+
+            Button {
+                library.playAlbum(album)
+            } label: {
+                Label("播放全部", systemImage: "play.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(theme.primaryText)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(theme.secondaryText.opacity(0.14), in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    // 多碟：碟列表（点进去才显示曲目）
+    private var discList: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 200, maximum: 280), spacing: 14)],
+                  spacing: 14) {
+            ForEach(discs, id: \.disc) { item in
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) { selectedDisc = item.disc }
+                } label: {
+                    HStack(spacing: 12) {
+                        Text(String(format: "%02d", item.disc))
+                            .font(.system(size: 26, weight: .bold, design: .rounded))
+                            .foregroundStyle(theme.primaryText)
+                            .frame(width: 52, height: 52)
+                            .background(theme.secondaryText.opacity(0.14),
+                                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("CD \(item.disc)")
+                                .font(.headline)
+                                .foregroundStyle(theme.primaryText)
+                            Text("\(item.tracks.count) 首")
+                                .font(.subheadline)
+                                .foregroundStyle(theme.secondaryText)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(theme.secondaryText)
+                    }
+                    .padding(12)
+                    .background(.white.opacity(nightMode ? 0.06 : 0.35),
+                                in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .contextMenu {
+                    Button("播放这张 CD") {
+                        library.playQueue = item.tracks
+                        if let first = item.tracks.first { library.play(first) }
+                    }
+                }
+            }
+        }
+    }
+
+    // 多碟：某一张碟的曲目
+    private func discContent(_ disc: Int) -> some View {
+        let tracks = discs.first { $0.disc == disc }?.tracks ?? []
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("CD \(disc)")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(theme.primaryText)
+                Text("\(tracks.count) 首")
+                    .font(.subheadline)
+                    .foregroundStyle(theme.secondaryText)
+                Spacer()
+                Button {
+                    library.playQueue = tracks
+                    if let first = tracks.first { library.play(first) }
+                } label: {
+                    Label("播放这张 CD", systemImage: "play.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(theme.primaryText)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(theme.secondaryText.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            LazyVStack(spacing: 6) {
+                ForEach(tracks) { track in
+                    TrackRow(track: track, library: library)
+                }
+            }
+        }
     }
 }
 
@@ -1452,6 +2693,7 @@ struct TrackRow: View {
     @ObservedObject var library: AudioLibrary
     @AppStorage("nightMode") private var nightMode = true
     private var theme: AppTheme { nightMode ? .night : .day }
+    private var isPlaying: Bool { library.currentTrack?.id == track.id }
 
     var body: some View {
         HStack(spacing: 8) {
@@ -1459,11 +2701,25 @@ struct TrackRow: View {
                 library.playTrack(track)
             } label: {
                 HStack(spacing: 12) {
-                    Image(systemName: library.currentTrack?.id == track.id
-                          ? "speaker.wave.2.fill" : "music.note")
-                        .foregroundStyle(library.currentTrack?.id == track.id
-                                         ? theme.primaryText : theme.secondaryText)
-                        .frame(width: 20)
+                    // 左侧：该歌曲所属专辑的封面缩略图（原来是音符图标）
+                    CoverArtwork(artwork: track.artwork, fallbackName: track.album, size: 15)
+                        .frame(width: 34, height: 34)
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(.white.opacity(isPlaying ? 0.30 : 0.12), lineWidth: 0.8)
+                        }
+                        .overlay(alignment: .bottomTrailing) {
+                            // 播放中的那首：封面右下角加一个小喇叭角标（保留原来的"正在播放"识别）
+                            if isPlaying {
+                                Image(systemName: "speaker.wave.2.fill")
+                                    .font(.system(size: 8, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .padding(2.5)
+                                    .background(Circle().fill(.black.opacity(0.62)))
+                                    .offset(x: 4, y: 4)
+                            }
+                        }
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(track.title)
@@ -1511,6 +2767,12 @@ struct TrackRow: View {
                     }
                 }
             }
+        }
+        // 拖到右侧播放列表面板即可加入队列
+        .onDrag {
+            let provider = NSItemProvider(object: (TrackDragPayload.make(track.id)) as NSString)
+            provider.suggestedName = TrackDragPayload.make(track.id)   // 供落点同步识别
+            return provider
         }
     }
 }
@@ -1578,9 +2840,14 @@ struct PlaylistTrackRow: View {
 
 struct SongListView: View {
     @ObservedObject var library: AudioLibrary
+    var hero: Namespace.ID
     @AppStorage("nightMode") private var nightMode = true
     private var theme: AppTheme { nightMode ? .night : .day }
-    @State private var searchText = ""
+
+    private var searchText: String {
+        get { library.songSearchText }
+        nonmutating set { library.songSearchText = newValue }
+    }
 
     private var filteredTracks: [AudioTrack] {
         guard !searchText.isEmpty else { return library.tracks }
@@ -1604,16 +2871,26 @@ struct SongListView: View {
                             .foregroundStyle(theme.secondaryText)
                     }
                     Spacer()
-                    HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass")
-                            .foregroundStyle(theme.secondaryText)
-                        TextField("搜索歌曲", text: $searchText)
-                            .textFieldStyle(.plain)
-                            .foregroundStyle(theme.primaryText)
+                    ZStack {
+                        // 吸顶时原位留占位（保持标题行高度），真正的框飞到顶部
+                        Color.clear.frame(width: 220, height: 34)
+                        if !library.songSearchPinned {
+                            HStack(spacing: 6) {
+                                Image(systemName: "magnifyingglass")
+                                    .foregroundStyle(theme.secondaryText)
+                                TextField("搜索歌曲", text: Binding(
+                                    get: { library.songSearchText },
+                                    set: { library.songSearchText = $0 }
+                                ))
+                                .textFieldStyle(.plain)
+                                .foregroundStyle(theme.primaryText)
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(width: 220, height: 34)
+                            .glassEffect(in: Capsule())
+                            .matchedGeometryEffect(id: "songSearch", in: hero)
+                        }
                     }
-                    .padding(.horizontal, 12)
-                    .frame(width: 220, height: 34)
-                    .glassEffect(in: Capsule())
                 }
 
                 if filteredTracks.isEmpty {
@@ -1621,7 +2898,7 @@ struct SongListView: View {
                         .foregroundStyle(theme.secondaryText)
                         .padding(.top, 20)
                 } else {
-                    VStack(spacing: 6) {
+                    LazyVStack(spacing: 6) {
                         ForEach(filteredTracks) { track in
                             TrackRow(track: track, library: library)
                         }
@@ -1629,7 +2906,20 @@ struct SongListView: View {
                 }
             }
             .padding(18)
+            .background(
+                ScrollOffsetReader { y in
+                    // 滚过标题行（≈56pt）后搜索栏吸到顶栏；同一次事务里改状态，
+                    // matchedGeometryEffect 会把它「飞」到新位置（不是淡入淡出）
+                    SearchDebug.log("y=\(Int(y))")
+                    let pinned = y > -52
+                    guard pinned != library.songSearchPinned else { return }
+                    withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
+                        library.songSearchPinned = pinned
+                    }
+                }
+            )
         }
+        .onDisappear { library.songSearchPinned = false }
         .background(ScrollbarStyler())
     }
 }
@@ -1662,7 +2952,7 @@ struct RecentListView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.top, 60)
                 } else {
-                    VStack(spacing: 6) {
+                    LazyVStack(spacing: 6) {
                         ForEach(library.recentTracks) { track in
                             TrackRow(track: track, library: library)
                         }
@@ -1719,7 +3009,7 @@ struct ArtistListView: View {
                         Spacer()
                     }
 
-                    VStack(spacing: 6) {
+                    LazyVStack(spacing: 6) {
                         ForEach(selectedTracks) { track in
                             TrackRow(track: track, library: library)
                         }
@@ -1796,7 +3086,7 @@ struct FavoritesView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.top, 60)
                 } else {
-                    VStack(spacing: 6) {
+                    LazyVStack(spacing: 6) {
                         ForEach(library.favoriteTracks) { track in
                             TrackRow(track: track, library: library)
                         }
@@ -1855,7 +3145,7 @@ struct PlaylistView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.top, 60)
                     } else {
-                        VStack(spacing: 6) {
+                        LazyVStack(spacing: 6) {
                             ForEach(playlistTracks) { track in
                                 PlaylistTrackRow(track: track, playlist: playlist, library: library)
                             }
@@ -1888,6 +3178,13 @@ struct NowPlayingBar: View {
     @AppStorage("nightMode") private var nightMode = true
     @AppStorage("dynamicCoverEnabled") private var dynamicCoverEnabled = true
     private var theme: AppTheme { nightMode ? .night : .day }
+
+    /// 播放栏前景色：白天模式按封面平均亮度反色
+    /// （亮封面 → 深色图标；暗封面 → 白色图标），夜间模式保持白色
+    private var isBarInverted: Bool { !nightMode && library.albumPalette.luminance > 0.45 }
+    private var fgPrimary: Color { isBarInverted ? Color.black.opacity(0.84) : theme.primaryText }
+    private var fgSecondary: Color { isBarInverted ? Color.black.opacity(0.56) : theme.secondaryText }
+    private var fgTertiary: Color { isBarInverted ? Color.black.opacity(0.40) : theme.tertiaryText }
     @State private var seekPosition: Double = 0
     @State private var isDragging = false
     @State private var isVolumeDragging = false
@@ -1928,7 +3225,7 @@ struct NowPlayingBar: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(library.currentTrack?.title ?? "未在播放")
                         .font(.headline)
-                        .foregroundStyle(theme.primaryText)
+                        .foregroundStyle(fgPrimary)
                         .lineLimit(1)
                         .id(library.currentTrack?.id)  // 切歌时强制重建（防御 UI 不刷新）
                     HStack(spacing: 6) {
@@ -1936,33 +3233,46 @@ struct NowPlayingBar: View {
                             .lineLimit(1)
                         if let sr = library.currentTrack?.sampleRateText {
                             Text("· \(sr)")
-                                .foregroundStyle(theme.tertiaryText)
+                                .foregroundStyle(fgTertiary)
                         }
                         if let bd = library.currentTrack?.bitDepthText {
                             Text("· \(bd)")
-                                .foregroundStyle(theme.tertiaryText)
+                                .foregroundStyle(fgTertiary)
                         }
                         if let br = library.liveBitrate, br > 0 {
                             Text("· \(br) kbps")
-                                .foregroundStyle(theme.tertiaryText)
+                                .foregroundStyle(fgTertiary)
                         }
                     }
                     .font(.subheadline)
-                    .foregroundStyle(theme.secondaryText)
+                    .foregroundStyle(fgSecondary)
                     .id(library.currentTrack?.id)  // 切歌时强制重建
                 }
                 .lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            // 中栏：播放控制（固定中央，圆形液态玻璃）
-            HStack(spacing: 24) {
+            // 中栏：播放控制（固定中央，圆形液态玻璃）+ 随机/循环
+            HStack(spacing: 16) {
+                // 随机播放
+                Button {
+                    library.isShuffled.toggle()
+                } label: {
+                    Image(systemName: "shuffle")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(library.isShuffled ? fgPrimary : fgTertiary)
+                        .frame(width: 34, height: 34)
+                        .glassEffect(nightMode ? .clear : .regular, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help(library.isShuffled ? "随机播放：开" : "随机播放：关")
+
                 Button { library.previous() } label: {
                     Image(systemName: "backward.fill")
                         .font(.title2.weight(.semibold))
-                        .foregroundStyle(theme.primaryText)
+                        .foregroundStyle(fgPrimary)
                         .frame(width: 48, height: 48)
-                        .glassEffect(.clear, in: Circle())
+                        .glassEffect(nightMode ? .clear : .regular, in: Circle())
                 }
                 .buttonStyle(.plain)
                 .disabled(library.tracks.isEmpty)
@@ -1970,9 +3280,11 @@ struct NowPlayingBar: View {
                 Button { library.togglePlay() } label: {
                     Image(systemName: library.isPlaying ? "pause.fill" : "play.fill")
                         .font(.title.weight(.bold))
-                        .foregroundStyle(theme.primaryText)
+                        .foregroundStyle(fgPrimary)
                         .frame(width: 62, height: 62)
-                        .glassEffect(.clear, in: Circle())
+                        .glassEffect(nightMode ? .clear : .regular, in: Circle())
+                        // 专辑主色光晕：每张专辑的播放按钮都带自己的色彩
+                        .shadow(color: library.albumPalette.glow.opacity(0.55), radius: 22)
                 }
                 .buttonStyle(.plain)
                 .disabled(library.currentTrack == nil)
@@ -1980,54 +3292,77 @@ struct NowPlayingBar: View {
                 Button { library.next() } label: {
                     Image(systemName: "forward.fill")
                         .font(.title2.weight(.semibold))
-                        .foregroundStyle(theme.primaryText)
+                        .foregroundStyle(fgPrimary)
                         .frame(width: 48, height: 48)
-                        .glassEffect(.clear, in: Circle())
+                        .glassEffect(nightMode ? .clear : .regular, in: Circle())
                 }
                 .buttonStyle(.plain)
                 .disabled(library.tracks.isEmpty)
+
+                // 循环模式：关 → 列表循环 → 单曲循环
+                Button {
+                    switch library.repeatMode {
+                    case .off: library.repeatMode = .all
+                    case .all: library.repeatMode = .one
+                    case .one: library.repeatMode = .off
+                    }
+                } label: {
+                    Image(systemName: library.repeatMode == .one ? "repeat.1" : "repeat")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(library.repeatMode == .off ? fgTertiary : fgPrimary)
+                        .frame(width: 34, height: 34)
+                        .glassEffect(nightMode ? .clear : .regular, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help(library.repeatMode == .one ? "单曲循环" : (library.repeatMode == .all ? "列表循环" : "不循环"))
             }
-            .frame(width: 215)
+            .frame(width: 330)
 
             // 右栏：进度（可拖动） + 音量
             HStack(spacing: 14) {
-                HStack(spacing: 8) {
-                    Text(library.formatTime(library.currentTime))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(theme.secondaryText)
-                    VStack(spacing: 3) {
-                        if isDragging {
-                            Text(library.formatTime(seekPosition))
-                                .font(.caption.monospacedDigit().weight(.semibold))
-                                .foregroundStyle(theme.primaryText)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .glassEffect(in: Capsule())
-                                .transition(.opacity)
-                        }
-                        Slider(value: $seekPosition, in: 0...max(1, duration), onEditingChanged: { editing in
-                            isDragging = editing
-                            if !editing {
-                                library.seek(to: seekPosition)
+                TimelineView(.animation(paused: !library.isPlaying || isDragging)) { _ in
+                    // 逐帧读播放器的渲染时钟：进度条和秒数跟着屏幕刷新率走
+                    let shown = isDragging ? seekPosition : min(library.smoothPlaybackTime(), max(1, duration))
+                    HStack(spacing: 8) {
+                        Text(library.formatTime(shown))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(fgSecondary)
+                        VStack(spacing: 3) {
+                            if isDragging {
+                                Text(library.formatTime(seekPosition))
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(fgPrimary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .glassEffect(in: Capsule())
+                                    .transition(.opacity)
                             }
-                        })
-                        .frame(width: 140)
-                        .tint(Color(white: 0.75))
+                            Slider(value: Binding(get: { shown }, set: { seekPosition = $0 }),
+                                   in: 0...max(1, duration),
+                                   onEditingChanged: { editing in
+                                       isDragging = editing
+                                       if !editing {
+                                           library.seek(to: seekPosition)
+                                       }
+                                   })
+                            .frame(width: 140)
+                            .tint(library.albumPalette.lyricBright)
+                        }
+                        .animation(.easeInOut(duration: 0.15), value: isDragging)
+                        Text(library.formatTime(library.currentTrack?.duration ?? 0))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(fgSecondary)
                     }
-                    .animation(.easeInOut(duration: 0.15), value: isDragging)
-                    Text(library.formatTime(library.currentTrack?.duration ?? 0))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(theme.secondaryText)
                 }
 
                 HStack(spacing: 8) {
                     Image(systemName: library.volume == 0 ? "speaker.slash.fill" : "speaker.fill")
-                        .foregroundStyle(theme.secondaryText)
+                        .foregroundStyle(fgSecondary)
                     VStack(spacing: 3) {
                         if isVolumeDragging {
                             Text("\(Int(library.volume * 100))%")
                                 .font(.caption.monospacedDigit().weight(.semibold))
-                                .foregroundStyle(theme.primaryText)
+                                .foregroundStyle(fgPrimary)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 4)
                                 .glassEffect(in: Capsule())
@@ -2037,7 +3372,7 @@ struct NowPlayingBar: View {
                             isVolumeDragging = editing
                         })
                         .frame(width: 80)
-                        .tint(Color(white: 0.75))
+                        .tint(library.albumPalette.lyricBright)   // 与大封面进度条同一配色
                     }
                     .animation(.easeInOut(duration: 0.15), value: isVolumeDragging)
                 }
@@ -2051,10 +3386,194 @@ struct NowPlayingBar: View {
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
-        .glassEffect(theme.glass, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .glassEffect(theme.barGlass, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     private var duration: Double {
         library.currentTrack?.duration ?? 0
+    }
+}
+
+// MARK: - 逐字歌词
+
+/// 当前行歌词的「逐字高亮 + 轻微上浮」。
+///
+/// 为什么是遮罩而不是逐字改颜色：
+/// 遮罩是一条**连续滑动的扫描线**，GPU 合成，看起来最丝滑；逐字改颜色是离散跳变，会显得一顿一顿。
+///
+/// 长句折行时会变成上下两行：如果用一个整块矩形当遮罩，两行会被同时从左往右扫。
+/// 所以这里按**行**分别擦：用 NSFont 行高（实测与 SwiftUI 排版一致，132 = 66×2）
+/// 把遮罩切成若干条横带，第 n 行只有在前一行擦完后才开始擦，阅读顺序正确。
+///
+/// 时间来自 `AudioLibrary.smoothPlaybackTime()`（播放器采样级），
+/// 不能用 0.5s 的 progressTimer，否则每半秒跳一下。
+struct KaraokeLineView: View {
+    let text: String
+    let fontSize: CGFloat
+    let weight: Font.Weight
+    let lineStart: Double
+    let lineEnd: Double
+    let startOffset: Double
+    let lyricOffset: Double
+    let isPlaying: Bool
+    /// 高亮色 = 专辑主色提亮（每首歌的歌词高亮自带这张专辑的色调）
+    let highlight: Color
+    /// 高亮层相对文字的纵向偏移：大封面保留 2pt 的「轻微上浮」，
+    /// 悬浮窗传 0 让高亮与文字完全重合（小字号下 2pt 会看成重影）
+    var highlightLift: CGFloat = 2
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            // 底层：未唱部分
+            Text(text)
+                .foregroundColor(.white.opacity(0.42))
+            // 高亮层：被逐行擦过的扫描线点亮 + 轻微上浮
+            Text(text)
+                .foregroundColor(highlight)
+                .mask { wipeMask }
+                .offset(y: -highlightLift)
+        }
+        .font(.system(size: fontSize, weight: weight))
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// 遮罩：按行依次擦过（Canvas 每帧只画几条渐变横带，成本极低）
+    private var wipeMask: some View {
+        GeometryReader { geo in
+            TimelineView(.animation(paused: !isPlaying)) { _ in
+                let p = progress
+                let lh = lineHeight
+                Canvas { context, size in
+                    let rows = max(1, Int((size.height / lh).rounded()))
+                    let cursor = p * Double(rows)          // 整体进度 → 行内进度
+                    for row in 0..<rows {
+                        let fraction = min(max(cursor - Double(row), 0), 1)
+                        guard fraction > 0 else { continue }
+                        let y = CGFloat(row) * lh
+                        let rect = CGRect(x: 0, y: y, width: size.width, height: lh)
+                        // 行内：左白右透明，边缘羽化，扫过去更柔和
+                        let feather = 0.02
+                        let a = max(0, min(1, fraction - feather))
+                        let b = max(a, min(1, fraction + feather))
+                        let shading = GraphicsContext.Shading.linearGradient(
+                            Gradient(stops: [
+                                .init(color: .white, location: 0),
+                                .init(color: .white, location: a),
+                                .init(color: .clear, location: b),
+                                .init(color: .clear, location: 1)
+                            ]),
+                            startPoint: CGPoint(x: 0, y: y),
+                            endPoint: CGPoint(x: size.width, y: y)
+                        )
+                        context.fill(Path(rect), with: shading)
+                    }
+                }
+                .frame(width: geo.size.width, height: geo.size.height)
+            }
+        }
+    }
+
+    /// SwiftUI 单行文字高度（实测 56pt semibold = 66pt，与 NSFont 度量一致）
+    private var lineHeight: CGFloat {
+        let font = NSFont.systemFont(ofSize: fontSize, weight: weight == .semibold ? .semibold : .regular)
+        return max(1, font.ascender - font.descender + font.leading)
+    }
+
+    /// 当前行已唱比例
+    private var progress: Double {
+        let span = lineEnd - lineStart
+        let t = AudioLibrary.shared.smoothPlaybackTime() + startOffset + lyricOffset
+        guard span > 0.01 else { return t >= lineEnd ? 1 : 0 }
+        return min(max((t - lineStart) / span, 0), 1)
+    }
+}
+
+
+/// 可动画的字号：SwiftUI 会按 animatableData 逐帧插值 size，
+/// 让「小字 → 大字」是连续放大，而不是两个不同视图硬替换。
+private struct AnimatableFontSize: ViewModifier, Animatable {
+    var size: CGFloat
+    var weight: Font.Weight
+
+    var animatableData: CGFloat {
+        get { size }
+        set { size = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        content.font(.system(size: size, weight: weight))
+    }
+}
+
+// MARK: - 拖拽自动滚动：找到外层 NSScrollView
+
+/// 弱引用持有 SwiftUI ScrollView 背后的 NSScrollView
+final class ScrollRef {
+    weak var view: NSScrollView?
+}
+
+/// 透明探针：挂在 ScrollView 内容里，向上遍历找到 NSScrollView 并交出去
+struct ScrollCatcher: NSViewRepresentable {
+    let onFound: (NSScrollView) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let v = CatcherView()
+        v.onFound = onFound
+        return v
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    final class CatcherView: NSView {
+        var onFound: ((NSScrollView) -> Void)?
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            var p: NSView? = superview
+            while let cur = p {
+                if let sv = cur as? NSScrollView {
+                    onFound?(sv)
+                    return
+                }
+                p = cur.superview
+            }
+        }
+    }
+}
+
+// MARK: - 播放波形（六根竖线，随播放上下跳动）
+
+struct WaveformBars: View {
+    var isPlaying: Bool
+    var color: Color
+    var barCount: Int = 6
+    var barWidth: CGFloat = 2
+    var spacing: CGFloat = 2
+    var maxHeight: CGFloat = 11
+    var minHeight: CGFloat = 3
+
+    var body: some View {
+        TimelineView(.animation(paused: !isPlaying)) { context in
+            let t = context.date.timeIntervalSinceReferenceDate
+            HStack(alignment: .center, spacing: spacing) {
+                ForEach(0..<barCount, id: \.self) { i in
+                    Capsule()
+                        .fill(color)
+                        .frame(width: barWidth, height: height(at: t, index: i))
+                }
+            }
+            .frame(height: maxHeight)
+        }
+    }
+
+    private func height(at time: TimeInterval, index: Int) -> CGFloat {
+        guard isPlaying else { return minHeight + (maxHeight - minHeight) * 0.18 }
+        // 每根线不同频率 + 不同相位，形成自然的波纹起伏
+        let speed = 3.2 + Double(index) * 0.85
+        let phase = Double(index) * 1.15 + 0.6
+        let wave = (sin(time * speed + phase) + 1) / 2          // 0…1
+        let secondary = (sin(time * (speed * 0.57) + phase * 1.7) + 1) / 2
+        let mixed = wave * 0.7 + secondary * 0.3
+        return minHeight + (maxHeight - minHeight) * CGFloat(mixed)
     }
 }

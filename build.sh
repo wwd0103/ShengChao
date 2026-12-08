@@ -9,7 +9,11 @@ cd "$(dirname "$0")"
 APP_NAME="声潮"
 BUNDLE="build/${APP_NAME}.app"
 EXEC_NAME="LiquidGlassPlayer"
-SDK="$(xcrun --show-sdk-path --sdk macosx)"
+# 固定 macOS 26 SDK：CLT 27.0（Swift 6.4）的 MacOSX27 SDK 把 @State 改成了宏，
+# 但 CLT 未随附 libSwiftUIMacros 插件 → 编译报 "plugin for module 'SwiftUIMacros' not found"
+# 项目 target 是 macOS 26.0，直接用 26.x SDK 最稳（没有则回退系统默认）
+SDK="/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk"
+[ -d "${SDK}" ] || SDK="$(xcrun --show-sdk-path --sdk macosx)"
 TARGET="arm64-apple-macosx26.0"
 
 echo "==> 清理旧构建"
@@ -25,7 +29,7 @@ swiftc -parse-as-library \
   -sdk "${SDK}" \
   -target "${TARGET}" \
   -swift-version 5 \
-  -framework SwiftUI -framework AppKit -framework AVFoundation -framework CoreImage \
+  -framework SwiftUI -framework AppKit -framework AVFoundation -framework CoreImage -framework MediaPlayer \
   -import-objc-header Sources/bridge.h \
   build/ort_bridge.o \
   vendor/libonnxruntime.1.dylib \
@@ -33,10 +37,25 @@ swiftc -parse-as-library \
   -O \
   -o "${BUNDLE}/Contents/MacOS/${EXEC_NAME}" \
   Sources/LiquidGlassPlayerApp.swift \
+  Sources/CrashGuard.swift \
+  Sources/NowPlayingController.swift \
+  Sources/MenuBarPlayerView.swift \
+  Sources/CoverThumbCache.swift \
+  Sources/ArtworkCache.swift \
+  Sources/AlbumPalette.swift \
+  Sources/SettingsView.swift \
+  Sources/ScanCache.swift \
+  Sources/PCMMetadata.swift \
+  Sources/AlbumFolders.swift \
+  Sources/QueuePanelView.swift \
+  Sources/CoverFlowView.swift \
+  Sources/DepthPrefetch.swift \
   Sources/CueParser.swift \
   Sources/Lyrics.swift \
   Sources/AudioLibrary.swift \
   Sources/Scrollbar.swift \
+  Sources/ScrollOffsetReader.swift \
+  Sources/SearchDebug.swift \
   Sources/ContentView.swift \
   Sources/FloatingPlayerView.swift \
   Sources/SplashView.swift \
@@ -83,9 +102,9 @@ cat > "${BUNDLE}/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.2.1.0</string>
+    <string>1.5.0.0</string>
     <key>CFBundleVersion</key>
-    <string>1.2.1.0</string>
+    <string>1.5.0.0</string>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>NSHighResolutionCapable</key>

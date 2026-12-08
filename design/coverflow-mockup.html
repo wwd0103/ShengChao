@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>声潮 · 封面流效果图</title>
+<style>
+  :root{
+    --fg:#fff; --fg2:rgba(255,255,255,.62); --fg3:rgba(255,255,255,.40);
+    --line:rgba(255,255,255,.10);
+    --glass:rgba(255,255,255,.06);
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{
+    font-family:-apple-system,"SF Pro Text","PingFang SC",sans-serif;
+    background:#0b0a12;
+    display:flex; align-items:flex-start; justify-content:center;
+    padding:24px;
+  }
+  /* ---------- 窗口 ---------- */
+  .window{
+    position:relative; width:1180px; height:700px; border-radius:16px; overflow:hidden;
+    background:
+      radial-gradient(120% 90% at 15% 10%, #4a2a6b 0%, transparent 55%),
+      radial-gradient(100% 80% at 85% 25%, #2b3f7a 0%, transparent 60%),
+      radial-gradient(120% 100% at 50% 110%, #6a2a4d 0%, transparent 65%),
+      linear-gradient(160deg,#2a1f3d 0%, #14121f 55%, #0d0b14 100%);
+    box-shadow:0 40px 90px rgba(0,0,0,.6), inset 0 0 0 1px rgba(255,255,255,.06);
+    display:flex; flex-direction:column;
+  }
+  /* 顶栏 */
+  .topbar{height:56px;display:flex;align-items:center;justify-content:space-between;padding:0 20px;flex:none}
+  .logo{display:flex;align-items:center;gap:8px;font-weight:600;letter-spacing:.5px;color:var(--fg)}
+  .logo .wave{display:flex;align-items:center;gap:2px;height:16px}
+  .logo .wave i{width:2px;border-radius:1px;background:#fff;display:block}
+  .logo small{font-size:9px;letter-spacing:2px;color:var(--fg3);font-weight:500}
+  .btns{display:flex;gap:10px;align-items:center}
+  .pill{height:34px;border-radius:17px;background:var(--glass);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;color:var(--fg2);font-size:12px}
+  .pill.scan{padding:0 16px;gap:6px}
+  .circle{width:44px;height:34px;border-radius:17px}
+  /* 主体 */
+  .body{flex:1;display:flex;min-height:0}
+  .sidebar{width:198px;margin:0 0 14px 14px;padding:14px 10px;flex:none;
+    background:var(--glass);border:1px solid var(--line);border-radius:14px;
+    display:flex;flex-direction:column;gap:2px}
+  .side-title{font-size:11px;color:var(--fg3);padding:6px 10px 8px;letter-spacing:.4px}
+  .side-item{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:9px;color:var(--fg2);font-size:13px}
+  .side-item.active{background:rgba(255,255,255,.14);color:#fff}
+  .side-item .ico{width:14px;height:14px;border-radius:4px;background:currentColor;opacity:.85}
+  /* 内容区 */
+  .content{flex:1;position:relative;min-width:0;padding:10px 0 0 20px;display:flex;flex-direction:column}
+  .page-title{font-size:22px;font-weight:700;color:#fff;letter-spacing:.3px}
+  .page-sub{margin-top:4px;font-size:11px;color:var(--fg3)}
+  /* ---------- Cover Flow ---------- */
+  .flow{
+    flex:1;position:relative;margin-top:6px;margin-left:-20px;
+    perspective:1400px; perspective-origin:50% 45%;
+    overflow:hidden;
+  }
+  .stage{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;transform-style:preserve-3d}
+  .cover{
+    position:absolute; width:400px; height:400px; border-radius:12px;
+    transform-style:preserve-3d;
+    box-shadow:0 30px 60px rgba(0,0,0,.55);
+    overflow:hidden;
+    transition:transform .5s cubic-bezier(.22,.68,.36,1), filter .5s;
+  }
+  /* 位移按"内容宽度的百分比"放大，让最外侧刚好顶到窗口左右边缘 */
+  .cover.c0{transform:translateX(0) rotateY(0deg) scale(1); z-index:60}
+  .cover.c-1{transform:translateX(-72%) rotateY(54deg) scale(.94); z-index:50; filter:brightness(.84) saturate(.95)}
+  .cover.c1 {transform:translateX(72%)  rotateY(-54deg) scale(.94); z-index:50; filter:brightness(.84) saturate(.95)}
+  .cover.c-2{transform:translateX(-126%) rotateY(60deg) scale(.88); z-index:40; filter:brightness(.66) saturate(.9)}
+  .cover.c2 {transform:translateX(126%)  rotateY(-60deg) scale(.88); z-index:40; filter:brightness(.66) saturate(.9)}
+  .cover.c-3{transform:translateX(-172%) rotateY(64deg) scale(.84); z-index:30; filter:brightness(.50) saturate(.86)}
+  .cover.c3 {transform:translateX(172%)  rotateY(-64deg) scale(.84); z-index:30; filter:brightness(.50) saturate(.86)}
+  .cover.c-4{transform:translateX(-210%) rotateY(68deg) scale(.80); z-index:20; filter:brightness(.36) saturate(.8)}
+  .cover.c4 {transform:translateX(210%)  rotateY(-68deg) scale(.80); z-index:20; filter:brightness(.36) saturate(.8)}
+
+  .cover .art{position:absolute;inset:0}
+  .cover .shine{
+    position:absolute;inset:0;pointer-events:none;
+    background:linear-gradient(115deg, rgba(255,255,255,.22) 0%, rgba(255,255,255,0) 32%, rgba(0,0,0,.16) 100%);
+  }
+  .play-btn{
+    position:absolute;right:14px;bottom:14px;width:34px;height:34px;border-radius:50%;
+    background:rgba(255,255,255,.9);display:flex;align-items:center;justify-content:center;
+    box-shadow:0 4px 12px rgba(0,0,0,.35);
+  }
+  .play-btn:after{
+    content:"";width:0;height:0;border-left:11px solid #1c1c22;
+    border-top:7px solid transparent;border-bottom:7px solid transparent;margin-left:2px;
+  }
+  /* 底部信息（只在居中封面下方） */
+  .now-line{
+    position:absolute;left:0;right:0;bottom:6px;display:flex;flex-direction:column;align-items:center;gap:2px;
+    pointer-events:none;
+  }
+  .now-line .t{font-size:13px;color:#fff;font-weight:600}
+  .now-line .a{font-size:11px;color:var(--fg3)}
+  /* 播放栏 */
+  .playbar{
+    margin:0 14px 14px;height:72px;border-radius:16px;flex:none;
+    background:rgba(0,0,0,.28);
+    -webkit-backdrop-filter:blur(18px) saturate(140%);backdrop-filter:blur(18px) saturate(140%);
+    border:1px solid rgba(255,255,255,.10);
+    display:flex;align-items:center;padding:0 18px;gap:14px;
+  }
+  .mini{width:46px;height:46px;border-radius:10px;background:linear-gradient(135deg,#f0a04b,#d9544b);flex:none}
+  .meta{display:flex;flex-direction:column;gap:2px;min-width:170px}
+  .meta .t{font-size:13px;color:#fff;font-weight:600}
+  .meta .s{font-size:11px;color:var(--fg3)}
+  .transport{display:flex;align-items:center;gap:18px;margin:0 auto;color:var(--fg2)}
+  .tbtn{width:34px;height:34px;border-radius:50%;display:flex;align-items:center;justify-content:center}
+  .tbtn.main{width:40px;height:40px;background:rgba(255,255,255,.10);color:#fff}
+  .tbtn.addon{width:26px;height:26px;border:none;background:transparent;color:var(--fg3);font-size:11px}
+  .track{display:flex;align-items:center;gap:8px;font-size:11px;color:var(--fg3);min-width:200px}
+  .bar{width:130px;height:3px;border-radius:2px;background:rgba(255,255,255,.18);position:relative}
+  .bar>i{position:absolute;left:0;top:0;bottom:0;width:32%;border-radius:2px;background:#d8e26a}
+  /* 设置示意 */
+  .setting{
+    position:absolute;right:18px;bottom:20px;width:250px;border-radius:14px;padding:14px 16px;
+    background:rgba(20,18,28,.72);border:1px solid rgba(255,255,255,.12);
+    -webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px);
+    box-shadow:0 18px 40px rgba(0,0,0,.45);
+  }
+  .setting h4{font-size:11px;color:var(--fg3);font-weight:500;margin-bottom:10px;letter-spacing:.3px}
+  .seg{display:flex;background:rgba(255,255,255,.08);border-radius:9px;padding:3px}
+  .seg div{flex:1;text-align:center;font-size:12px;padding:6px 0;border-radius:7px;color:var(--fg2)}
+  .seg div.on{background:rgba(255,255,255,.92);color:#15131c;font-weight:600}
+</style>
+</head>
+<body>
+<div class="window">
+  <!-- 顶栏 -->
+  <div class="topbar">
+    <div class="logo">
+      <div class="wave"><i style="height:6px"></i><i style="height:12px"></i><i style="height:9px"></i><i style="height:14px"></i><i style="height:8px"></i><i style="height:11px"></i></div>
+      声潮 <small>SOUND WAVE</small>
+    </div>
+    <div class="btns">
+      <div class="pill scan">扫描音乐</div>
+      <div class="circle pill">☀</div>
+      <div class="circle pill active">☾</div>
+      <div class="circle pill">☰</div>
+      <div class="circle pill">⚙</div>
+    </div>
+  </div>
+
+  <div class="body">
+    <!-- 侧边栏（原样不动） -->
+    <div class="sidebar">
+      <div class="side-title">音乐资料库</div>
+      <div class="side-item"><span class="ico"></span>最近播放</div>
+      <div class="side-item"><span class="ico"></span>歌曲</div>
+      <div class="side-item active"><span class="ico"></span>专辑</div>
+      <div class="side-item"><span class="ico"></span>艺术家</div>
+      <div class="side-item"><span class="ico"></span>收藏</div>
+      <div class="side-item"><span class="ico"></span>播放列表 ›</div>
+    </div>
+
+    <!-- 内容 -->
+    <div class="content">
+      <div class="page-title">专辑</div>
+      <div class="page-sub">5 张专辑 · 65 首歌曲</div>
+
+      <!-- Cover Flow -->
+      <div class="flow">
+        <div class="stage">
+          <div class="cover c-4"><div class="art" style="background:linear-gradient(150deg,#20304f,#0b1120)"></div><div class="shine"></div></div>
+          <div class="cover c-3"><div class="art" style="background:linear-gradient(140deg,#243d5c,#3f6f8f)"></div><div class="shine"></div></div>
+          <div class="cover c-2">
+            <div class="art" style="background:linear-gradient(150deg,#1b2a4a,#0d1526 60%,#2a1b3d)"></div>
+            <div class="shine"></div>
+            <div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#dfe6f5;font-family:Georgia,serif;font-size:26px;letter-spacing:2px">DO U KNOW</div>
+          </div>
+          <div class="cover c-1">
+            <div class="art" style="background:linear-gradient(140deg,#3b1f4d,#7a2f5c 45%,#c0563f)"></div>
+            <div class="shine"></div>
+            <div style="position:absolute;inset:0;display:flex;flex-direction:column;justify-content:flex-end;padding:24px;color:#fff">
+              <div style="font-family:Georgia,serif;font-size:28px;line-height:1">ONE<b style="font-weight:400">REPUBLIC</b></div>
+              <div style="font-family:Georgia,serif;font-style:italic;font-size:18px;margin-top:6px;opacity:.9">Artificial Paradise</div>
+            </div>
+          </div>
+          <div class="cover c0">
+            <div class="art" style="background:
+              radial-gradient(80% 60% at 30% 30%, #2f6f63 0%, transparent 60%),
+              radial-gradient(70% 60% at 75% 70%, #7fd6c4 0%, transparent 55%),
+              linear-gradient(150deg,#12433d,#0d2a28)"></div>
+            <div class="shine"></div>
+            <div style="position:absolute;inset:0;display:flex;flex-direction:column;justify-content:space-between;padding:30px">
+              <div style="font-family:Georgia,serif;font-size:38px;color:#ff7a4d;letter-spacing:1px">THE LIFE</div>
+              <div style="align-self:flex-end;font-family:Georgia,serif;font-size:32px;color:#ff7a4d;letter-spacing:1px">OF A SHOWGIRL</div>
+            </div>
+            <button class="play-btn"></button>
+          </div>
+          <div class="cover c1">
+            <div class="art" style="background:linear-gradient(135deg,#e7c7d8,#f2b6c6 40%,#9fd8b0)"></div>
+            <div class="shine"></div>
+            <div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center">
+              <div style="width:130px;height:160px;border-radius:8px;background:#f2739b"></div>
+            </div>
+          </div>
+          <div class="cover c2">
+            <div class="art" style="background:linear-gradient(160deg,#d9d9d9,#8c8c8c 55%,#3c3c3c)"></div>
+            <div class="shine"></div>
+            <div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center">
+              <div style="font-family:Georgia,serif;font-size:50px;color:#1c1c1c;opacity:.72">任</div>
+            </div>
+          </div>
+          <div class="cover c3"><div class="art" style="background:linear-gradient(140deg,#3d5c3a,#6f8f4f)"></div><div class="shine"></div></div>
+          <div class="cover c4"><div class="art" style="background:linear-gradient(150deg,#5c3d3a,#8f4f4f)"></div><div class="shine"></div></div>
+        </div>
+        <!-- 居中封面下方信息 -->
+        <div class="now-line">
+          <div class="t">The Life of a Showgirl</div>
+          <div class="a">Taylor Swift · 2025</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 底部播放栏（原样不动） -->
+  <div class="playbar">
+    <div class="mini"></div>
+    <div class="meta">
+      <div class="t">The Fate of Ophelia</div>
+      <div class="s">Taylor Swift · The Life of a Showgirl</div>
+    </div>
+    <div class="transport">
+      <div class="tbtn addon">⟲</div>
+      <div class="tbtn">⏮</div>
+      <div class="tbtn main">▶</div>
+      <div class="tbtn">⏭</div>
+      <div class="tbtn addon">⟳</div>
+    </div>
+    <div class="track">
+      <span>1:12</span>
+      <div class="bar"><i></i></div>
+      <span>3:21</span>
+      <span style="margin-left:8px">🔊 ▬▬▬</span>
+    </div>
+  </div>
+
+  <!-- 设置里的开关示意 -->
+  <div class="setting">
+    <h4>设置 › 界面</h4>
+    <div class="seg"><div>网格</div><div class="on">封面流</div></div>
+  </div>
+</div>
+</body>
+</html>

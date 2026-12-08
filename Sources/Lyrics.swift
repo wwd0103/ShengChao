@@ -58,18 +58,26 @@ enum LyricsParser {
             // 歌词文本 = 去掉所有时间戳后剩余部分
             var text = line
             for m in matches.reversed() {
-                text = (text as NSString).replacingCharacters(in: m.range, with: "")
+                let r = m.range
+                // 完整匹配的 range 必然有效，但仍做护栏（防未来改动引入越界替换）
+                let cur = text as NSString
+                guard r.location != NSNotFound,
+                      r.location <= cur.length, r.length <= cur.length - r.location else { continue }
+                text = cur.replacingCharacters(in: r, with: "")
             }
             text = text.trimmingCharacters(in: .whitespaces)
             guard !text.isEmpty else { continue }
 
             // 每个时间戳生成一行（重复段）
             for m in matches {
-                let min = Double(ns.substring(with: m.range(at: 1))) ?? 0
-                let sec = Double(ns.substring(with: m.range(at: 2))) ?? 0
+                // 组 1/2（分/秒）必参与匹配；组 3（小数秒 .xx）可缺席——
+                // 缺席时 range(at: 3) 返回 {NSNotFound, 0}，直接 substring 会抛 NSRangeException
+                // （ObjC 异常 Swift 无法捕获，实测导致整个进程 abort 闪退），故统一走安全取组
+                let min = Double(groupText(ns, match: m, at: 1)) ?? 0
+                let sec = Double(groupText(ns, match: m, at: 2)) ?? 0
                 var frac: Double = 0
                 if m.numberOfRanges > 3 {
-                    let s = ns.substring(with: m.range(at: 3))
+                    let s = groupText(ns, match: m, at: 3)
                     if !s.isEmpty, let v = Double(s) {
                         frac = v / pow(10, Double(s.count))
                     }
@@ -80,12 +88,20 @@ enum LyricsParser {
         return result.sorted { $0.time < $1.time }
     }
 
+    /// 安全取正则捕获组文本：组未参与匹配（range 为 {NSNotFound, 0}）或越界时返回空串。
+    /// NSString.substring(with:) 对 NSNotFound 位置会抛 NSRangeException，
+    /// 该 ObjC 异常无法被 Swift 捕获 → terminate → abort（线上「扫描闪退」即此路径）。
+    private static func groupText(_ ns: NSString, match: NSTextCheckingResult, at index: Int) -> String {
+        let r = match.range(at: index)
+        guard r.location != NSNotFound,
+              r.location <= ns.length, r.length <= ns.length - r.location else { return "" }
+        return ns.substring(with: r)
+    }
+
     // MARK: - 内嵌歌词读取（ID3 USLT / iTunes ©lyr / FLAC LYRICS）
 
-    /// 从音频文件内嵌标签读取歌词；外部同名 .lrc 缺失时由调用方兜底使用
-    static func loadEmbeddedLyrics(url: URL, duration: Double) async -> [LyricsLine]? {
-        let asset = AVURLAsset(url: url)
-        guard let items = try? await asset.load(.metadata) else { return nil }
+    /// 复用已加载的 metadata 解析内嵌歌词（避免为歌词再开一个 AVURLAsset 重读一遍）
+    static func loadEmbeddedLyrics(from items: [AVMetadataItem], duration: Double) async -> [LyricsLine]? {
         var text: String?
         for item in items {
             let keyStr = ((item.key as? String) ?? "").lowercased()
